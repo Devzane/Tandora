@@ -9,7 +9,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from app.config import get_settings
+from app.database import SessionLocal, get_db
 from app.api.v1 import api_v1_router
+from app.services.draft_service import recover_stale_generation_requests_if_ready
 from app.ui import ui_router
 from app.middleware.security import LocalSecurityMiddleware
 
@@ -19,6 +21,31 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 logger = logging.getLogger("tandora")
+
+
+def run_startup_stale_generation_recovery() -> int:
+    """Recover expired 'in_progress' draft generation requests during startup."""
+    override = app.dependency_overrides.get(get_db)
+    if override is not None:
+        resource = override()
+        if hasattr(resource, "__next__"):
+            db = next(resource)
+            try:
+                return recover_stale_generation_requests_if_ready(db)
+            finally:
+                try:
+                    next(resource)
+                except StopIteration:
+                    pass
+                if hasattr(resource, "close"):
+                    resource.close()
+        return recover_stale_generation_requests_if_ready(resource)
+
+    db = SessionLocal()
+    try:
+        return recover_stale_generation_requests_if_ready(db)
+    finally:
+        db.close()
 
 
 @asynccontextmanager
@@ -31,6 +58,18 @@ async def lifespan(app: FastAPI):
         settings.fastapi_port,
         settings.dry_run
     )
+    try:
+        recovered_count = run_startup_stale_generation_recovery()
+        if recovered_count > 0:
+            logger.warning(
+                "Recovered %d stale in-progress draft generation request(s) during startup.",
+                recovered_count,
+            )
+    except Exception as exc:
+        logger.warning(
+            "Startup stale generation recovery skipped due to database error (%s).",
+            type(exc).__name__,
+        )
     yield
     logger.info("Tandora Local Hub shutting down.")
 
