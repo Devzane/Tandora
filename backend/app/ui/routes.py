@@ -77,6 +77,7 @@ from app.services.draft_service import (
     get_draft,
     get_opportunity_outreach_panel_data,
     get_outreach_thread,
+    get_thread_eligibility_summaries,
     get_thread_eligibility_summary,
     initialize_outreach_thread_with_status,
     list_draft_versions,
@@ -907,7 +908,7 @@ def _render_threads_index(
     )
 
     thread_latest_drafts = {t.id: _latest_draft_map(list(t.drafts or [])) for t in threads}
-    thread_eligibilities = {t.id: get_thread_eligibility_summary(db, t) for t in threads}
+    thread_eligibilities = get_thread_eligibility_summaries(db, threads)
     thread_status_badges = {t.id: _thread_status_badge_class(t.status) for t in threads}
     return templates.TemplateResponse(
         request=request,
