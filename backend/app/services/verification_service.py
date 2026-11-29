@@ -3,6 +3,7 @@
 import json
 import logging
 import threading
+from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -128,9 +129,84 @@ def get_latest_verification(db: Session, email_address_id: int) -> EmailVerifica
     stmt = (
         select(EmailVerification)
         .where(EmailVerification.email_address_id == email_address_id)
-        .order_by(EmailVerification.verified_at.desc())
+        .order_by(EmailVerification.verified_at.desc(), EmailVerification.id.desc())
     )
     return db.execute(stmt).scalars().first()
+
+
+def pick_latest_verification(
+    verifications: Sequence[EmailVerification] | None,
+) -> EmailVerification | None:
+    """Pick the most recent EmailVerification from an in-memory collection without issuing queries."""
+    if not verifications:
+        return None
+    return max(
+        verifications,
+        key=lambda v: (
+            v.verified_at.astimezone(timezone.utc).replace(tzinfo=None)
+            if v.verified_at.tzinfo is not None
+            else v.verified_at,
+            v.id or 0,
+        ),
+    )
+
+
+def get_latest_verifications_by_email_ids(
+    db: Session,
+    email_address_ids: Sequence[int],
+) -> dict[int, EmailVerification]:
+    """Batch-fetch the latest EmailVerification for each requested email_address_id."""
+    unique_ids = list(dict.fromkeys(eid for eid in email_address_ids if eid is not None))
+    if not unique_ids:
+        return {}
+
+    latest_by_id: dict[int, EmailVerification] = {}
+    chunk_size = 500
+    for idx in range(0, len(unique_ids), chunk_size):
+        chunk = unique_ids[idx : idx + chunk_size]
+        rows = (
+            db.execute(
+                select(EmailVerification)
+                .where(EmailVerification.email_address_id.in_(chunk))
+                .order_by(EmailVerification.verified_at.desc(), EmailVerification.id.desc())
+            )
+            .scalars()
+            .all()
+        )
+        for row in rows:
+            latest_by_id.setdefault(row.email_address_id, row)
+    return latest_by_id
+
+
+def evaluate_address_usability(
+    email_obj: EmailAddress | None,
+    verification: EmailVerification | None,
+    *,
+    now: datetime | None = None,
+) -> tuple[bool, str]:
+    """Evaluate email eligibility using already-loaded EmailAddress and EmailVerification models."""
+    if not email_obj:
+        return False, "Email address not found"
+    if email_obj.suppressed:
+        return False, f"Address is suppressed: {email_obj.suppressed_reason or 'Suppressed'}"
+
+    if not verification:
+        return False, "Address has not been verified"
+
+    check_now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    exp = verification.expires_at
+    if exp.tzinfo is not None:
+        exp = exp.astimezone(timezone.utc).replace(tzinfo=None)
+    if exp <= check_now:
+        return False, "Verification has expired (older than 30 days)"
+
+    if verification.status in ("safe", "catch-all", "role_account"):
+        return True, verification.status
+
+    if verification.status == "inbox_full":
+        return False, "Mailbox is full (inbox_full, recovery pending)"
+
+    return False, f"Address verification status is {verification.status}"
 
 
 def verify_email_address(
@@ -306,20 +382,7 @@ def is_address_usable(db: Session, email_address_id: int) -> tuple[bool, str]:
         return False, f"Address is suppressed: {email_obj.suppressed_reason or 'Suppressed'}"
 
     verification = get_latest_verification(db, email_address_id)
-    if not verification:
-        return False, "Address has not been verified"
-
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
-    if verification.expires_at <= now:
-        return False, "Verification has expired (older than 30 days)"
-
-    if verification.status in ("safe", "catch-all", "role_account"):
-        return True, verification.status
-
-    if verification.status == "inbox_full":
-        return False, "Mailbox is full (inbox_full, recovery pending)"
-
-    return False, f"Address verification status is {verification.status}"
+    return evaluate_address_usability(email_obj, verification)
 
 
 def get_verification_stats(db: Session) -> dict[str, Any]:
