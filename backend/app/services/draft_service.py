@@ -5,28 +5,42 @@ defensive output parsing/validation, outreach thread initialization with recipie
 eligibility gating, atomic draft versioning, draft retrieval, and audit logging.
 """
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import logging
 import re
+import time
 from typing import Any
+import uuid
 
-from sqlalchemy import and_, case, func, or_, select, text
+from sqlalchemy import and_, case, func, inspect as sa_inspect, or_, select, text, update as sa_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.orm.session import SessionTransactionOrigin
 
+from app import config as app_config
+from app.config import MissingCredentialError
 from app.models.company import Company
 from app.models.contact import Contact
 from app.models.draft import Draft
+from app.models.draft_generation_request import DraftGenerationRequest
 from app.models.email_address import EmailAddress
+from app.models.email_verification import EmailVerification
 from app.models.linkedin_post import LinkedInPost
 from app.models.opportunity import Opportunity
+from app.models.opportunity_contact import OpportunityContact
 from app.models.outreach_thread import OutreachThread
 from app.providers.llm_factory import get_llm_provider
 from app.providers.llm_interface import DraftResult, LLMGenerationError, LLMProvider
 from app.services.audit_service import write_audit_log
-from app.services.verification_service import KeyedMutexRegistry, is_address_usable
+from app.services.verification_service import (
+    KeyedMutexRegistry,
+    get_latest_verification,
+    is_address_usable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +55,28 @@ MAX_LINKEDIN_POSTS = 3
 VALID_DRAFT_TYPES = ("initial", "followup")
 VALID_FOLLOWUP_NUMBERS = (1, 2, 3)
 INELIGIBLE_THREAD_STATUSES = ("suppressed", "replied", "bounced", "closed", "sending")
+CANONICAL_THREAD_STATUSES = (
+    "draft",
+    "approved",
+    "sent",
+    "replied",
+    "bounced",
+    "suppressed",
+    "closed",
+)
+VALID_OUTREACH_THREAD_STATUSES = (
+    "draft",
+    "approved",
+    "sending",
+    "sent",
+    "replied",
+    "bounced",
+    "suppressed",
+    "closed",
+)
+IDEMPOTENCY_KEY_MAX_LENGTH = 128
+STALE_GENERATION_ERROR_TYPE = "StaleGenerationRecovered"
+STALE_GENERATION_ERROR_DETAIL = "Previous in-progress draft generation lease expired and was recovered."
 
 # Auxiliary in-process lock keyed by outreach_thread_id to reduce single-process
 # SQLite contention. Authoritative cross-process/connection integrity is enforced
@@ -103,6 +139,18 @@ class OutreachEligibilityError(ValueError):
 
 class DraftVersionConflictError(LLMGenerationError, ValueError):
     """Raised when concurrent draft persistence encounters a version uniqueness conflict."""
+
+
+class InvalidThreadStatusError(ValueError):
+    """Raised when filtering outreach threads by an unsupported status string."""
+
+
+class DraftGenerationInProgressError(ValueError):
+    """Raised when a matching draft generation request is already currently executing."""
+
+
+class DraftIdempotencyConflictError(ValueError):
+    """Raised when an idempotency key is reused with different generation parameters."""
 
 
 @dataclass(frozen=True)
@@ -797,12 +845,16 @@ def _create_thread_with_audit(
     opportunity_id: int,
     contact_id: int,
     selected_email_address_id: int,
-) -> OutreachThread:
-    """Insert OutreachThread inside an active write transaction or savepoint."""
+) -> tuple[OutreachThread, bool]:
+    """Insert OutreachThread inside an active write transaction or savepoint.
+
+    Returns:
+        tuple[OutreachThread, bool]: (thread, was_created)
+    """
     existing = _find_thread_by_opp_contact(db, opportunity_id, contact_id)
     if existing is not None:
         if existing.selected_email_address_id == selected_email_address_id:
-            return existing
+            return existing, False
         raise ThreadConflictError(
             f"Outreach thread already exists for opportunity {opportunity_id} and contact {contact_id} "
             f"with selected email address ID {existing.selected_email_address_id}."
@@ -830,7 +882,7 @@ def _create_thread_with_audit(
         existing_after_race = _find_thread_by_opp_contact(db, opportunity_id, contact_id)
         if existing_after_race is not None:
             if existing_after_race.selected_email_address_id == selected_email_address_id:
-                return existing_after_race
+                return existing_after_race, False
             raise ThreadConflictError(
                 f"Outreach thread already exists for opportunity {opportunity_id} and contact {contact_id} "
                 f"with selected email address ID {existing_after_race.selected_email_address_id}."
@@ -854,7 +906,7 @@ def _create_thread_with_audit(
             "status": thread.status,
         },
     )
-    return thread
+    return thread, True
 
 
 def _driver_in_transaction(db: Session) -> bool:
@@ -879,6 +931,76 @@ def _has_caller_managed_transaction(db: Session) -> bool:
     return _driver_in_transaction(db)
 
 
+@contextmanager
+def _caller_nested_savepoint(db: Session):
+    """Open a true SQLite SAVEPOINT inside an active caller-managed transaction.
+
+    Note: pysqlite defers emitting DBAPI BEGIN until the first DML statement, so a
+    bare SAVEPOINT after SELECT-only queries would auto-commit on RELEASE SAVEPOINT.
+    Ensuring an outer BEGIN (never BEGIN IMMEDIATE) when no DBAPI tx is open keeps
+    SAVEPOINT rollback/release strictly scoped inside the caller's outer transaction.
+    """
+    if not _driver_in_transaction(db):
+        db.execute(text("BEGIN"))
+    with db.begin_nested():
+        yield
+
+
+def initialize_outreach_thread_with_status(
+    db: Session,
+    opportunity_id: int,
+    contact_id: int,
+    selected_email_address_id: int,
+) -> tuple[OutreachThread, bool]:
+    """Initialize or idempotently retrieve an outreach thread and indicate creation status.
+
+    Returns:
+        tuple[OutreachThread, bool]: (thread, created) where created is True when
+        a new OutreachThread row was created, or False when an identical existing
+        thread was returned.
+    """
+    caller_managed_tx = _has_caller_managed_transaction(db)
+    validate_recipient_eligibility(db, opportunity_id, contact_id, selected_email_address_id)
+
+    existing = _find_thread_by_opp_contact(db, opportunity_id, contact_id)
+    if existing is not None:
+        if existing.selected_email_address_id == selected_email_address_id:
+            if not caller_managed_tx and db.in_transaction():
+                db.rollback()
+            return existing, False
+        if not caller_managed_tx and db.in_transaction():
+            db.rollback()
+        raise ThreadConflictError(
+            f"Outreach thread already exists for opportunity {opportunity_id} and contact {contact_id} "
+            f"with selected email address ID {existing.selected_email_address_id}."
+        )
+
+    if not caller_managed_tx:
+        if db.in_transaction():
+            db.rollback()
+        try:
+            if not db.in_transaction():
+                db.execute(text("BEGIN IMMEDIATE"))
+            db.expire_all()
+            thread, created = _create_thread_with_audit(
+                db, opportunity_id, contact_id, selected_email_address_id
+            )
+            db.commit()
+            return thread, created
+        except Exception:
+            db.rollback()
+            raise
+
+    if _driver_in_transaction(db):
+        with db.begin_nested():
+            return _create_thread_with_audit(
+                db, opportunity_id, contact_id, selected_email_address_id
+            )
+    return _create_thread_with_audit(
+        db, opportunity_id, contact_id, selected_email_address_id
+    )
+
+
 def initialize_outreach_thread(
     db: Session,
     opportunity_id: int,
@@ -896,46 +1018,13 @@ def initialize_outreach_thread(
         already hold a caller-managed transaction or uncommitted writes, backed by
         the database UNIQUE constraint `uq_outreach_threads_opp_contact`.
     """
-    caller_managed_tx = _has_caller_managed_transaction(db)
-    validate_recipient_eligibility(db, opportunity_id, contact_id, selected_email_address_id)
-
-    existing = _find_thread_by_opp_contact(db, opportunity_id, contact_id)
-    if existing is not None:
-        if existing.selected_email_address_id == selected_email_address_id:
-            if not caller_managed_tx and db.in_transaction():
-                db.rollback()
-            return existing
-        if not caller_managed_tx and db.in_transaction():
-            db.rollback()
-        raise ThreadConflictError(
-            f"Outreach thread already exists for opportunity {opportunity_id} and contact {contact_id} "
-            f"with selected email address ID {existing.selected_email_address_id}."
-        )
-
-    if not caller_managed_tx:
-        if db.in_transaction():
-            db.rollback()
-        try:
-            if not db.in_transaction():
-                db.execute(text("BEGIN IMMEDIATE"))
-            db.expire_all()
-            thread = _create_thread_with_audit(
-                db, opportunity_id, contact_id, selected_email_address_id
-            )
-            db.commit()
-            return thread
-        except Exception:
-            db.rollback()
-            raise
-
-    if _driver_in_transaction(db):
-        with db.begin_nested():
-            return _create_thread_with_audit(
-                db, opportunity_id, contact_id, selected_email_address_id
-            )
-    return _create_thread_with_audit(
-        db, opportunity_id, contact_id, selected_email_address_id
+    thread, _ = initialize_outreach_thread_with_status(
+        db,
+        opportunity_id=opportunity_id,
+        contact_id=contact_id,
+        selected_email_address_id=selected_email_address_id,
     )
+    return thread
 
 
 def _validate_thread_for_drafting(db: Session, thread: OutreachThread, draft_type: str) -> None:
@@ -1064,7 +1153,915 @@ def _allocate_and_insert_draft(
     return draft
 
 
-def generate_and_persist_draft(
+def normalize_thread_status_filter(status: str | None) -> str | None:
+    """Normalize and validate an outreach thread status filter value."""
+    if status is None:
+        return None
+    if not isinstance(status, str):
+        raise InvalidThreadStatusError("Thread status filter must be a string.")
+    cleaned = status.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in VALID_OUTREACH_THREAD_STATUSES:
+        allowed = ", ".join(VALID_OUTREACH_THREAD_STATUSES)
+        raise InvalidThreadStatusError(
+            f"Unsupported outreach thread status '{cleaned}'. Expected one of: {allowed}."
+        )
+    return cleaned
+
+
+def _normalize_idempotency_key(idempotency_key: str | None) -> str | None:
+    """Validate and normalize an optional draft-generation idempotency key."""
+    if idempotency_key is None:
+        return None
+    if not isinstance(idempotency_key, str):
+        raise DraftValidationError("Idempotency key must be a string.")
+    cleaned = idempotency_key.strip()
+    if not cleaned:
+        raise DraftValidationError("Idempotency key must not be empty.")
+    if len(cleaned) > IDEMPOTENCY_KEY_MAX_LENGTH:
+        raise DraftValidationError(
+            f"Idempotency key length ({len(cleaned)}) must not exceed {IDEMPOTENCY_KEY_MAX_LENGTH} characters."
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise DraftValidationError("Idempotency key must not contain control characters.")
+    return cleaned
+
+
+def _compute_generation_fingerprint(
+    *,
+    draft_type: str,
+    followup_number: int | None,
+    provider_name: str | None,
+    custom_instructions: str | None,
+) -> str:
+    """Compute a stable SHA-256 fingerprint binding idempotency keys to request parameters."""
+    canonical = json.dumps(
+        {
+            "draft_type": draft_type,
+            "followup_number": followup_number,
+            "provider": (provider_name or "").strip().lower(),
+            "custom_instructions": _clean_optional_text(custom_instructions) or "",
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _sanitize_generation_error_detail(exc: Exception) -> str:
+    """Extract a sanitized failure summary safe for database persistence without keys or prompts."""
+    if isinstance(
+        exc,
+        (
+            OutreachEligibilityError,
+            DraftValidationError,
+            MissingCredentialError,
+            LLMGenerationError,
+            DraftVersionConflictError,
+            ValueError,
+        ),
+    ):
+        text_val = " ".join(str(exc).replace("\r", " ").replace("\n", " ").split())
+        return text_val[:450]
+    return type(exc).__name__
+
+
+def _utc_now_naive() -> datetime:
+    """Return current UTC timestamp stripped of tzinfo for consistent SQLite DateTime storage/comparison."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _as_utc_naive(dt: datetime | None) -> datetime | None:
+    """Normalize an optional datetime to UTC without tzinfo."""
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _resolve_generation_lease_seconds(lease_seconds: float | None = None) -> float:
+    """Resolve active draft-generation lease duration in seconds compatible with LLM timeout."""
+    if lease_seconds is not None:
+        if lease_seconds <= 0:
+            raise ValueError("Draft generation lease duration must be positive.")
+        return float(lease_seconds)
+    return app_config.get_settings().effective_draft_generation_lease_seconds()
+
+
+def _lease_token_condition(expected_token: str | None):
+    """Build SQL predicate matching exact nullable lease_token ownership."""
+    if expected_token is None:
+        return DraftGenerationRequest.lease_token.is_(None)
+    return DraftGenerationRequest.lease_token == expected_token
+
+
+def _stale_inflight_predicate(now: datetime, legacy_cutoff: datetime):
+    """Build SQL predicate matching expired 'in_progress' generation requests (including legacy rows)."""
+    return and_(
+        DraftGenerationRequest.status == "in_progress",
+        or_(
+            and_(
+                DraftGenerationRequest.lease_expires_at.is_not(None),
+                DraftGenerationRequest.lease_expires_at <= now,
+            ),
+            and_(
+                DraftGenerationRequest.lease_expires_at.is_(None),
+                func.coalesce(
+                    DraftGenerationRequest.started_at,
+                    DraftGenerationRequest.updated_at,
+                    DraftGenerationRequest.created_at,
+                )
+                <= legacy_cutoff,
+            ),
+        ),
+    )
+
+
+def _active_unexpired_inflight_predicate(now: datetime, legacy_cutoff: datetime):
+    """Build SQL predicate matching active, non-expired 'in_progress' generation leases."""
+    return and_(
+        DraftGenerationRequest.status == "in_progress",
+        or_(
+            and_(
+                DraftGenerationRequest.lease_expires_at.is_not(None),
+                DraftGenerationRequest.lease_expires_at > now,
+            ),
+            and_(
+                DraftGenerationRequest.lease_expires_at.is_(None),
+                func.coalesce(
+                    DraftGenerationRequest.started_at,
+                    DraftGenerationRequest.updated_at,
+                    DraftGenerationRequest.created_at,
+                )
+                > legacy_cutoff,
+            ),
+        ),
+    )
+
+
+def _is_request_lease_expired(
+    req_row: DraftGenerationRequest,
+    *,
+    now: datetime,
+    legacy_cutoff: datetime,
+) -> bool:
+    """Return True when an 'in_progress' generation request's lease has expired."""
+    if req_row.status != "in_progress":
+        return False
+    lease_exp = _as_utc_naive(req_row.lease_expires_at)
+    if lease_exp is not None:
+        return lease_exp <= now
+    ref_ts = (
+        _as_utc_naive(req_row.started_at)
+        or _as_utc_naive(req_row.updated_at)
+        or _as_utc_naive(req_row.created_at)
+    )
+    if ref_ts is None:
+        return False
+    return ref_ts <= legacy_cutoff
+
+
+def _record_generation_recovered_audit(
+    db: Session,
+    *,
+    gen_req_id: int,
+    thread_id: int,
+    draft_type: str,
+    followup_number: int | None,
+    recovery_mode: str,
+    previous_started_at: datetime | None,
+    expired_at: datetime | None,
+    recovered_at: datetime,
+) -> None:
+    """Write a non-sensitive append-only audit entry for recovered stale generation leases."""
+    prev_ts = _as_utc_naive(previous_started_at)
+    exp_ts = _as_utc_naive(expired_at)
+    rec_ts = _as_utc_naive(recovered_at) or recovered_at
+    write_audit_log(
+        db,
+        event_type="draft_generation_recovered",
+        description=(
+            f"Recovered expired {draft_type} draft generation request #{gen_req_id} "
+            f"for outreach thread #{thread_id} ({recovery_mode})"
+        ),
+        entity_type="outreach_thread",
+        entity_id=thread_id,
+        metadata={
+            "thread_id": thread_id,
+            "generation_request_id": gen_req_id,
+            "draft_type": draft_type,
+            "followup_number": followup_number,
+            "recovery_mode": recovery_mode,
+            "previous_started_at": prev_ts.isoformat() if prev_ts is not None else None,
+            "expired_at": exp_ts.isoformat() if exp_ts is not None else None,
+            "recovered_at": rec_ts.isoformat(),
+        },
+    )
+
+
+def _atomic_mark_expired_request_failed(
+    db: Session,
+    *,
+    req_id: int,
+    thread_id: int,
+    draft_type: str,
+    followup_number: int | None,
+    expected_token: str | None,
+    previous_started_at: datetime | None,
+    expired_at: datetime | None,
+    now: datetime,
+    legacy_cutoff: datetime,
+    recovery_mode: str,
+) -> bool:
+    """Atomically transition an expired 'in_progress' request to 'failed' and audit recovery."""
+    res = db.execute(
+        sa_update(DraftGenerationRequest)
+        .where(
+            DraftGenerationRequest.id == req_id,
+            _lease_token_condition(expected_token),
+            _stale_inflight_predicate(now, legacy_cutoff),
+        )
+        .values(
+            status="failed",
+            draft_id=None,
+            lease_expires_at=None,
+            lease_token=None,
+            error_type=STALE_GENERATION_ERROR_TYPE,
+            error_detail=STALE_GENERATION_ERROR_DETAIL,
+            updated_at=now,
+        )
+    )
+    if (res.rowcount or 0) != 1:
+        return False
+    _record_generation_recovered_audit(
+        db,
+        gen_req_id=req_id,
+        thread_id=thread_id,
+        draft_type=draft_type,
+        followup_number=followup_number,
+        recovery_mode=recovery_mode,
+        previous_started_at=previous_started_at,
+        expired_at=expired_at,
+        recovered_at=now,
+    )
+    return True
+
+
+def _atomic_reclaim_expired_request_in_progress(
+    db: Session,
+    *,
+    req_id: int,
+    thread_id: int,
+    draft_type: str,
+    followup_number: int | None,
+    expected_token: str | None,
+    previous_started_at: datetime | None,
+    expired_at: datetime | None,
+    now: datetime,
+    new_lease_expires_at: datetime,
+    new_lease_token: str,
+    legacy_cutoff: datetime,
+) -> bool:
+    """Atomically reclaim an expired 'in_progress' request with a fresh lease token for same-key retry."""
+    res = db.execute(
+        sa_update(DraftGenerationRequest)
+        .where(
+            DraftGenerationRequest.id == req_id,
+            _lease_token_condition(expected_token),
+            _stale_inflight_predicate(now, legacy_cutoff),
+        )
+        .values(
+            status="in_progress",
+            draft_id=None,
+            error_type=None,
+            error_detail=None,
+            started_at=now,
+            lease_expires_at=new_lease_expires_at,
+            lease_token=new_lease_token,
+            updated_at=now,
+        )
+    )
+    if (res.rowcount or 0) != 1:
+        return False
+    _record_generation_recovered_audit(
+        db,
+        gen_req_id=req_id,
+        thread_id=thread_id,
+        draft_type=draft_type,
+        followup_number=followup_number,
+        recovery_mode="claim_retry",
+        previous_started_at=previous_started_at,
+        expired_at=expired_at,
+        recovered_at=now,
+    )
+    return True
+
+
+def _find_inflight_generation_requests(
+    db: Session,
+    *,
+    thread_id: int,
+    draft_type: str,
+    followup_number: int | None,
+    exclude_req_id: int | None = None,
+) -> list[DraftGenerationRequest]:
+    """Return active 'in_progress' generation requests for the same (thread, draft_type, followup_number)."""
+    filters = [
+        DraftGenerationRequest.outreach_thread_id == thread_id,
+        DraftGenerationRequest.draft_type == draft_type,
+        DraftGenerationRequest.status == "in_progress",
+    ]
+    if followup_number is None:
+        filters.append(DraftGenerationRequest.followup_number.is_(None))
+    else:
+        filters.append(DraftGenerationRequest.followup_number == followup_number)
+    if exclude_req_id is not None:
+        filters.append(DraftGenerationRequest.id != exclude_req_id)
+    return list(db.execute(select(DraftGenerationRequest).where(*filters)).scalars().all())
+
+
+def _recover_or_reject_conflicting_inflight(
+    db: Session,
+    *,
+    thread_id: int,
+    draft_type: str,
+    followup_number: int | None,
+    exclude_req_id: int | None = None,
+    now: datetime,
+    legacy_cutoff: datetime,
+) -> None:
+    """Reclaim expired conflicting inflight slots atomically, or reject if an active non-expired lease exists."""
+    inflight_rows = _find_inflight_generation_requests(
+        db,
+        thread_id=thread_id,
+        draft_type=draft_type,
+        followup_number=followup_number,
+        exclude_req_id=exclude_req_id,
+    )
+    for row in inflight_rows:
+        if not _is_request_lease_expired(row, now=now, legacy_cutoff=legacy_cutoff):
+            raise DraftGenerationInProgressError(
+                "A draft generation request for this outreach thread sequence is already in progress."
+            )
+        recovered = _atomic_mark_expired_request_failed(
+            db,
+            req_id=row.id,
+            thread_id=thread_id,
+            draft_type=row.draft_type,
+            followup_number=row.followup_number,
+            expected_token=row.lease_token,
+            previous_started_at=row.started_at,
+            expired_at=row.lease_expires_at,
+            now=now,
+            legacy_cutoff=legacy_cutoff,
+            recovery_mode="claim_supersede",
+        )
+        if not recovered:
+            raise DraftGenerationInProgressError(
+                "A draft generation request for this outreach thread sequence is already in progress."
+            )
+
+
+def _resolve_generation_request_race(
+    db: Session,
+    *,
+    thread_id: int,
+    idempotency_key: str | None,
+    draft_type: str,
+    followup_number: int | None,
+    fingerprint: str,
+) -> Draft:
+    """Resolve an atomic claim/constraint race on DraftGenerationRequest; returns replayed Draft or raises."""
+    if db.in_transaction():
+        db.rollback()
+    db.expire_all()
+    if idempotency_key is not None:
+        existing = db.execute(
+            select(DraftGenerationRequest).where(
+                DraftGenerationRequest.outreach_thread_id == thread_id,
+                DraftGenerationRequest.idempotency_key == idempotency_key,
+            )
+        ).scalars().first()
+        if existing is not None:
+            if existing.request_fingerprint != fingerprint:
+                db.rollback()
+                raise DraftIdempotencyConflictError(
+                    "Idempotency key has already been used for a different draft generation request."
+                )
+            if existing.status == "in_progress":
+                db.rollback()
+                raise DraftGenerationInProgressError(
+                    "A draft generation request with this idempotency key is already in progress."
+                )
+            if existing.status == "completed":
+                replayed = db.get(Draft, existing.draft_id) if existing.draft_id else None
+                db.rollback()
+                if replayed is not None:
+                    return replayed
+                raise DraftIdempotencyConflictError(
+                    "The draft produced by this idempotency key is no longer available."
+                )
+
+    if db.in_transaction():
+        db.rollback()
+    raise DraftGenerationInProgressError(
+        "A draft generation request for this outreach thread sequence is already in progress."
+    )
+
+
+def _claim_or_replay_generation_request(
+    db: Session,
+    *,
+    thread_id: int,
+    idempotency_key: str | None,
+    draft_type: str,
+    followup_number: int | None,
+    fingerprint: str,
+    lease_seconds: float | None = None,
+) -> tuple[int | None, str | None, Draft | None]:
+    """Claim a leased 'in_progress' DraftGenerationRequest slot or return a completed replay Draft.
+
+    Executed inside a short serialized write transaction before invoking the external LLM,
+    so no SQLite write lock is held during network generation. Automatically recovers expired
+    abandoned leases atomically while preserving active requests, fingerprints, and replays.
+    """
+    resolved_lease = _resolve_generation_lease_seconds(lease_seconds)
+    lease_delta = timedelta(seconds=resolved_lease)
+
+    with _draft_lock_registry.lock(thread_id):
+        if db.in_transaction():
+            db.rollback()
+        try:
+            if not db.in_transaction():
+                db.execute(text("BEGIN IMMEDIATE"))
+            db.expire_all()
+
+            thread = db.get(OutreachThread, thread_id)
+            if thread is None:
+                raise ValueError(f"OutreachThread {thread_id} not found.")
+
+            now = _utc_now_naive()
+            legacy_cutoff = now - lease_delta
+
+            if idempotency_key is not None:
+                existing = db.execute(
+                    select(DraftGenerationRequest).where(
+                        DraftGenerationRequest.outreach_thread_id == thread_id,
+                        DraftGenerationRequest.idempotency_key == idempotency_key,
+                    )
+                ).scalars().first()
+                if existing is not None:
+                    if existing.request_fingerprint != fingerprint:
+                        raise DraftIdempotencyConflictError(
+                            "Idempotency key has already been used for a different draft generation request."
+                        )
+                    if existing.status == "completed":
+                        replayed = db.get(Draft, existing.draft_id) if existing.draft_id else None
+                        if replayed is None:
+                            raise DraftIdempotencyConflictError(
+                                "The draft produced by this idempotency key is no longer available."
+                            )
+                        db.rollback()
+                        return None, None, replayed
+                    if existing.status == "in_progress":
+                        if not _is_request_lease_expired(
+                            existing, now=now, legacy_cutoff=legacy_cutoff
+                        ):
+                            raise DraftGenerationInProgressError(
+                                "A draft generation request with this idempotency key is already in progress."
+                            )
+                        _recover_or_reject_conflicting_inflight(
+                            db,
+                            thread_id=thread_id,
+                            draft_type=draft_type,
+                            followup_number=followup_number,
+                            exclude_req_id=existing.id,
+                            now=now,
+                            legacy_cutoff=legacy_cutoff,
+                        )
+                        new_lease_token = str(uuid.uuid4())
+                        new_lease_expires_at = now + lease_delta
+                        try:
+                            reclaimed = _atomic_reclaim_expired_request_in_progress(
+                                db,
+                                req_id=existing.id,
+                                thread_id=thread_id,
+                                draft_type=draft_type,
+                                followup_number=followup_number,
+                                expected_token=existing.lease_token,
+                                previous_started_at=existing.started_at,
+                                expired_at=existing.lease_expires_at,
+                                now=now,
+                                new_lease_expires_at=new_lease_expires_at,
+                                new_lease_token=new_lease_token,
+                                legacy_cutoff=legacy_cutoff,
+                            )
+                        except IntegrityError:
+                            db.rollback()
+                            replayed_after_race = _resolve_generation_request_race(
+                                db,
+                                thread_id=thread_id,
+                                idempotency_key=idempotency_key,
+                                draft_type=draft_type,
+                                followup_number=followup_number,
+                                fingerprint=fingerprint,
+                            )
+                            return None, None, replayed_after_race
+                        if not reclaimed:
+                            db.rollback()
+                            replayed_after_race = _resolve_generation_request_race(
+                                db,
+                                thread_id=thread_id,
+                                idempotency_key=idempotency_key,
+                                draft_type=draft_type,
+                                followup_number=followup_number,
+                                fingerprint=fingerprint,
+                            )
+                            return None, None, replayed_after_race
+                        db.commit()
+                        return existing.id, new_lease_token, None
+                    if existing.status == "failed":
+                        _recover_or_reject_conflicting_inflight(
+                            db,
+                            thread_id=thread_id,
+                            draft_type=draft_type,
+                            followup_number=followup_number,
+                            exclude_req_id=existing.id,
+                            now=now,
+                            legacy_cutoff=legacy_cutoff,
+                        )
+                        new_lease_token = str(uuid.uuid4())
+                        new_lease_expires_at = now + lease_delta
+                        try:
+                            retry_res = db.execute(
+                                sa_update(DraftGenerationRequest)
+                                .where(
+                                    DraftGenerationRequest.id == existing.id,
+                                    DraftGenerationRequest.status == "failed",
+                                )
+                                .values(
+                                    status="in_progress",
+                                    draft_id=None,
+                                    error_type=None,
+                                    error_detail=None,
+                                    started_at=now,
+                                    lease_expires_at=new_lease_expires_at,
+                                    lease_token=new_lease_token,
+                                    updated_at=now,
+                                )
+                            )
+                        except IntegrityError:
+                            db.rollback()
+                            replayed_after_race = _resolve_generation_request_race(
+                                db,
+                                thread_id=thread_id,
+                                idempotency_key=idempotency_key,
+                                draft_type=draft_type,
+                                followup_number=followup_number,
+                                fingerprint=fingerprint,
+                            )
+                            return None, None, replayed_after_race
+                        if (retry_res.rowcount or 0) != 1:
+                            db.rollback()
+                            replayed_after_race = _resolve_generation_request_race(
+                                db,
+                                thread_id=thread_id,
+                                idempotency_key=idempotency_key,
+                                draft_type=draft_type,
+                                followup_number=followup_number,
+                                fingerprint=fingerprint,
+                            )
+                            return None, None, replayed_after_race
+                        db.commit()
+                        return existing.id, new_lease_token, None
+
+            _recover_or_reject_conflicting_inflight(
+                db,
+                thread_id=thread_id,
+                draft_type=draft_type,
+                followup_number=followup_number,
+                now=now,
+                legacy_cutoff=legacy_cutoff,
+            )
+
+            new_lease_token = str(uuid.uuid4())
+            new_lease_expires_at = now + lease_delta
+            gen_req = DraftGenerationRequest(
+                outreach_thread_id=thread_id,
+                idempotency_key=idempotency_key,
+                draft_type=draft_type,
+                followup_number=followup_number,
+                request_fingerprint=fingerprint,
+                status="in_progress",
+                draft_id=None,
+                error_type=None,
+                error_detail=None,
+                started_at=now,
+                lease_expires_at=new_lease_expires_at,
+                lease_token=new_lease_token,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(gen_req)
+            try:
+                db.flush()
+            except IntegrityError:
+                db.rollback()
+                replayed_after_race = _resolve_generation_request_race(
+                    db,
+                    thread_id=thread_id,
+                    idempotency_key=idempotency_key,
+                    draft_type=draft_type,
+                    followup_number=followup_number,
+                    fingerprint=fingerprint,
+                )
+                return None, None, replayed_after_race
+
+            db.commit()
+            return gen_req.id, new_lease_token, None
+        except Exception:
+            if db.in_transaction():
+                db.rollback()
+            raise
+
+
+def _mark_generation_request_failed_with_audit(
+    db: Session,
+    *,
+    gen_req_id: int | None,
+    expected_lease_token: str | None = None,
+    thread_id: int,
+    draft_type: str,
+    followup_number: int | None,
+    provider: str | None,
+    model: str | None,
+    exc: Exception,
+) -> None:
+    """Release our fenced 'in_progress' slot to 'failed' with sanitized error state and audit log."""
+    error_type = type(exc).__name__
+    error_detail = _sanitize_generation_error_detail(exc)
+    with _draft_lock_registry.lock(thread_id):
+        try:
+            if db.in_transaction():
+                db.rollback()
+            if not db.in_transaction():
+                db.execute(text("BEGIN IMMEDIATE"))
+            db.expire_all()
+            now = _utc_now_naive()
+            if gen_req_id is not None:
+                res = db.execute(
+                    sa_update(DraftGenerationRequest)
+                    .where(
+                        DraftGenerationRequest.id == gen_req_id,
+                        DraftGenerationRequest.status == "in_progress",
+                        _lease_token_condition(expected_lease_token),
+                    )
+                    .values(
+                        status="failed",
+                        draft_id=None,
+                        lease_expires_at=None,
+                        lease_token=None,
+                        error_type=error_type,
+                        error_detail=error_detail,
+                        updated_at=now,
+                    )
+                )
+                if (res.rowcount or 0) != 1:
+                    db.rollback()
+                    logger.warning(
+                        "Skipping failure state update for thread_id=%d gen_req_id=%d: lease no longer active.",
+                        thread_id,
+                        gen_req_id,
+                    )
+                    return
+            write_audit_log(
+                db,
+                event_type="draft_generation_failed",
+                description=(
+                    f"Failed to generate {draft_type} draft for outreach thread #{thread_id} "
+                    f"({error_type})"
+                ),
+                entity_type="outreach_thread",
+                entity_id=thread_id,
+                metadata={
+                    "thread_id": thread_id,
+                    "draft_type": draft_type,
+                    "followup_number": followup_number,
+                    "provider": provider,
+                    "model": model,
+                    "error_type": error_type,
+                },
+            )
+            db.commit()
+        except Exception:
+            if db.in_transaction():
+                db.rollback()
+            logger.warning(
+                "Could not persist failed generation request state for thread_id=%d", thread_id
+            )
+
+
+def has_draft_generation_lease_schema(db: Session) -> bool:
+    """Return True when draft_generation_requests (with lease columns) and audit_log tables exist."""
+    bind = db.get_bind()
+    if bind is None:
+        return False
+    insp = sa_inspect(bind)
+    if not (insp.has_table("draft_generation_requests") and insp.has_table("audit_log")):
+        return False
+    col_names = {col["name"] for col in insp.get_columns("draft_generation_requests")}
+    return {"started_at", "lease_expires_at", "lease_token"}.issubset(col_names)
+
+
+def recover_stale_generation_requests(
+    db: Session,
+    *,
+    lease_seconds: float | None = None,
+) -> int:
+    """Atomically recover expired 'in_progress' DraftGenerationRequest records to 'failed' with audit logs.
+
+    Active non-expired requests are left untouched. Completed/failed records are ignored.
+    Uses atomic per-row compare-and-swap updates so concurrent recovery calls cannot double-recover.
+    """
+    resolved_lease = _resolve_generation_lease_seconds(lease_seconds)
+    lease_delta = timedelta(seconds=resolved_lease)
+    caller_managed_tx = _has_caller_managed_transaction(db)
+
+    now_scan = _utc_now_naive()
+    legacy_cutoff_scan = now_scan - lease_delta
+
+    if not caller_managed_tx and db.in_transaction():
+        db.rollback()
+
+    candidates = (
+        db.execute(
+            select(
+                DraftGenerationRequest.id,
+                DraftGenerationRequest.outreach_thread_id,
+                DraftGenerationRequest.draft_type,
+                DraftGenerationRequest.followup_number,
+                DraftGenerationRequest.lease_token,
+                DraftGenerationRequest.started_at,
+                DraftGenerationRequest.lease_expires_at,
+            ).where(_stale_inflight_predicate(now_scan, legacy_cutoff_scan))
+        )
+        .all()
+    )
+
+    if not caller_managed_tx and db.in_transaction():
+        db.rollback()
+
+    if not candidates:
+        return 0
+
+    recovered_count = 0
+    for req_id, thread_id, draft_type, followup_number, expected_token, prev_started_at, exp_at in candidates:
+        if not caller_managed_tx:
+            with _draft_lock_registry.lock(thread_id):
+                if db.in_transaction():
+                    db.rollback()
+                try:
+                    if not db.in_transaction():
+                        db.execute(text("BEGIN IMMEDIATE"))
+                    db.expire_all()
+                    now_write = _utc_now_naive()
+                    cutoff_write = now_write - lease_delta
+                    recovered = _atomic_mark_expired_request_failed(
+                        db,
+                        req_id=req_id,
+                        thread_id=thread_id,
+                        draft_type=draft_type,
+                        followup_number=followup_number,
+                        expected_token=expected_token,
+                        previous_started_at=prev_started_at,
+                        expired_at=exp_at,
+                        now=now_write,
+                        legacy_cutoff=cutoff_write,
+                        recovery_mode="startup_cleanup",
+                    )
+                    if recovered:
+                        db.commit()
+                        recovered_count += 1
+                    else:
+                        db.rollback()
+                except Exception:
+                    if db.in_transaction():
+                        db.rollback()
+                    raise
+        else:
+            with _caller_nested_savepoint(db):
+                now_write = _utc_now_naive()
+                cutoff_write = now_write - lease_delta
+                if _atomic_mark_expired_request_failed(
+                    db,
+                    req_id=req_id,
+                    thread_id=thread_id,
+                    draft_type=draft_type,
+                    followup_number=followup_number,
+                    expected_token=expected_token,
+                    previous_started_at=prev_started_at,
+                    expired_at=exp_at,
+                    now=now_write,
+                    legacy_cutoff=cutoff_write,
+                    recovery_mode="startup_cleanup",
+                ):
+                    recovered_count += 1
+
+    return recovered_count
+
+
+def recover_stale_generation_requests_if_ready(
+    db: Session,
+    *,
+    lease_seconds: float | None = None,
+) -> int:
+    """Run startup stale-generation recovery safely, skipping unmigrated databases."""
+    if not has_draft_generation_lease_schema(db):
+        logger.debug("Skipping stale draft generation recovery: lease schema is not yet applied.")
+        if not _has_caller_managed_transaction(db) and db.in_transaction() and not (db.new or db.dirty or db.deleted):
+            db.rollback()
+        return 0
+    return recover_stale_generation_requests(db, lease_seconds=lease_seconds)
+
+
+def renew_generation_lease(
+    db: Session,
+    *,
+    gen_req_id: int,
+    thread_id: int,
+    lease_token: str | None,
+    lease_seconds: float | None = None,
+) -> bool:
+    """Atomically extend an active, non-expired 'in_progress' lease owned by `lease_token`.
+
+    Returns True only when the row is still 'in_progress', matches `lease_token`, and
+    has not expired (`lease_expires_at > now`). Expired, reclaimed, completed, or failed
+    requests are never renewed or reclaimed (returns False cleanly without opening a
+    long-lived SQLite transaction).
+    """
+    if not lease_token or not isinstance(lease_token, str):
+        return False
+
+    resolved_lease = _resolve_generation_lease_seconds(lease_seconds)
+    lease_delta = timedelta(seconds=resolved_lease)
+    caller_managed_tx = _has_caller_managed_transaction(db)
+
+    if not caller_managed_tx:
+        with _draft_lock_registry.lock(thread_id):
+            if db.in_transaction():
+                db.rollback()
+            try:
+                if not db.in_transaction():
+                    db.execute(text("BEGIN IMMEDIATE"))
+                now = _utc_now_naive()
+                legacy_cutoff = now - lease_delta
+                new_lease_expires_at = now + lease_delta
+                res = db.execute(
+                    sa_update(DraftGenerationRequest)
+                    .where(
+                        DraftGenerationRequest.id == gen_req_id,
+                        DraftGenerationRequest.outreach_thread_id == thread_id,
+                        DraftGenerationRequest.lease_token == lease_token,
+                        _active_unexpired_inflight_predicate(now, legacy_cutoff),
+                    )
+                    .values(
+                        lease_expires_at=new_lease_expires_at,
+                        updated_at=now,
+                    )
+                )
+                if (res.rowcount or 0) != 1:
+                    db.rollback()
+                    return False
+                db.commit()
+                return True
+            except Exception:
+                if db.in_transaction():
+                    db.rollback()
+                raise
+
+    with _caller_nested_savepoint(db):
+        now = _utc_now_naive()
+        legacy_cutoff = now - lease_delta
+        new_lease_expires_at = now + lease_delta
+        res = db.execute(
+            sa_update(DraftGenerationRequest)
+            .where(
+                DraftGenerationRequest.id == gen_req_id,
+                DraftGenerationRequest.outreach_thread_id == thread_id,
+                DraftGenerationRequest.lease_token == lease_token,
+                _active_unexpired_inflight_predicate(now, legacy_cutoff),
+            )
+            .values(
+                lease_expires_at=new_lease_expires_at,
+                updated_at=now,
+            )
+        )
+        return (res.rowcount or 0) == 1
+
+
+def generate_and_persist_draft_with_status(
     db: Session,
     thread_id: int,
     draft_type: str = "initial",
@@ -1072,31 +2069,65 @@ def generate_and_persist_draft(
     custom_instructions: str | None = None,
     provider: LLMProvider | None = None,
     provider_name: str | None = None,
-) -> Draft:
-    """Generate, validate, and persist a versioned AI draft for an outreach thread.
+    idempotency_key: str | None = None,
+    single_flight: bool = False,
+) -> tuple[Draft, bool]:
+    """Generate, validate, and persist a versioned AI draft with optional SQLite-backed idempotency.
 
-    Executes eligibility validation, context assembly, prompt building, external LLM
-    generation, and output validation outside any database write lock. Then enters
-    a serialized write transaction (SQLite BEGIN IMMEDIATE when session is not already
-    in a caller-managed transaction, or a savepoint otherwise) to re-check eligibility,
-    allocate the next monotonic version scoped by (thread, draft_type, followup_number),
-    persist the Draft with redacted generation_prompt, and record an audit_log entry.
+    Notes on lease renewal & fencing:
+        Because `GeminiProvider.generate()` and `OllamaProvider.generate()` perform
+        synchronous blocking `httpx.Client.post()` calls (where scalar `timeout` limits
+        individual socket/transfer phases rather than total wall-clock duration) and Stage 4
+        omits background heartbeat threads, continuous mid-HTTP renewal is not run inside
+        `provider.generate()`. If pre-LLM preparation consumes at least 25% of the active
+        lease, `renew_generation_lease()` atomically extends the unexpired owned lease before
+        closing transactions and invoking the LLM; a failed renewal aborts immediately without
+        persisting or overwriting reclaimed state, and Phase 2 `lease_token` fencing rejects
+        persistence if an unrenewed call ever outlives its lease and is reclaimed.
 
-    Concurrency guarantees & limitations:
-        - Within a single application process, `_draft_lock_registry` reduces lock contention
-          per thread_id.
-        - Across connections/processes, SQLite `BEGIN IMMEDIATE` serializes readers/writers
-          before `MAX(version)` is computed, and `uq_drafts_initial_version` +
-          `uq_drafts_thread_version` enforce uniqueness at the database layer.
-        - If a caller passes a session with an already-open transaction, a nested savepoint
-          is used without calling `BEGIN IMMEDIATE` or committing the outer transaction.
+    Returns:
+        tuple[Draft, bool]: (draft, created) where created is False when an idempotent
+        replay returns an already-completed Draft without re-invoking the LLM provider.
     """
     caller_managed_tx = _has_caller_managed_transaction(db)
     norm_type, norm_followup = _normalize_draft_target(draft_type, followup_number)
+    clean_key = _normalize_idempotency_key(idempotency_key)
+    track_request = (clean_key is not None or single_flight) and not caller_managed_tx
 
-    thread_exists = False
+    if caller_managed_tx and clean_key is not None:
+        raise RuntimeError(
+            "Idempotent draft generation cannot commit in-progress state inside a caller-managed transaction."
+        )
+
+    gen_req_id: int | None = None
+    claim_lease_token: str | None = None
+    resolved_lease_seconds: float | None = None
+    phase1_started_monotonic: float | None = None
+    if track_request:
+        resolved_lease_seconds = _resolve_generation_lease_seconds()
+        fingerprint = _compute_generation_fingerprint(
+            draft_type=norm_type,
+            followup_number=norm_followup,
+            provider_name=provider_name,
+            custom_instructions=custom_instructions,
+        )
+        gen_req_id, claim_lease_token, replayed_draft = _claim_or_replay_generation_request(
+            db,
+            thread_id=thread_id,
+            idempotency_key=clean_key,
+            draft_type=norm_type,
+            followup_number=norm_followup,
+            fingerprint=fingerprint,
+            lease_seconds=resolved_lease_seconds,
+        )
+        if replayed_draft is not None:
+            return replayed_draft, False
+        phase1_started_monotonic = time.monotonic()
+
+    thread_exists = track_request
     resolved_provider: str | None = provider_name
     resolved_model: str | None = None
+    lease_lost_in_phase1 = False
 
     try:
         thread = db.get(OutreachThread, thread_id)
@@ -1122,6 +2153,31 @@ def generate_and_persist_draft(
 
         active_provider = provider if provider is not None else get_llm_provider(provider_name)
         resolved_model = getattr(active_provider, "model", None)
+
+        # Ensure no read snapshot stays open while awaiting external LLM HTTP response
+        if not caller_managed_tx and db.in_transaction():
+            db.rollback()
+
+        if (
+            gen_req_id is not None
+            and claim_lease_token is not None
+            and resolved_lease_seconds is not None
+            and phase1_started_monotonic is not None
+            and (time.monotonic() - phase1_started_monotonic) >= (resolved_lease_seconds * 0.25)
+        ):
+            renewed = renew_generation_lease(
+                db,
+                gen_req_id=gen_req_id,
+                thread_id=thread_id,
+                lease_token=claim_lease_token,
+                lease_seconds=resolved_lease_seconds,
+            )
+            if not renewed:
+                lease_lost_in_phase1 = True
+                raise DraftGenerationInProgressError(
+                    "Draft generation lease expired or was reclaimed before LLM invocation."
+                )
+
         result: DraftResult = active_provider.generate(prompt)
         resolved_provider = result.provider
         resolved_model = result.model
@@ -1132,7 +2188,19 @@ def generate_and_persist_draft(
         if not caller_managed_tx:
             if db.in_transaction():
                 db.rollback()
-            if thread_exists:
+            if track_request and not lease_lost_in_phase1:
+                _mark_generation_request_failed_with_audit(
+                    db,
+                    gen_req_id=gen_req_id,
+                    expected_lease_token=claim_lease_token,
+                    thread_id=thread_id,
+                    draft_type=norm_type,
+                    followup_number=norm_followup,
+                    provider=resolved_provider,
+                    model=resolved_model,
+                    exc=exc,
+                )
+            elif not track_request and thread_exists:
                 _record_generation_failure_audit(
                     db,
                     thread_id=thread_id,
@@ -1144,15 +2212,34 @@ def generate_and_persist_draft(
                 )
         raise
 
-    # Phase 2: Serialized write transaction for atomic version allocation and persistence
+    # Phase 2: Serialized write transaction for fenced lease check, version allocation, and persistence
     with _draft_lock_registry.lock(thread_id):
         if not caller_managed_tx:
             if db.in_transaction():
                 db.rollback()
+            lease_lost = False
             try:
                 if not db.in_transaction():
                     db.execute(text("BEGIN IMMEDIATE"))
                 db.expire_all()
+
+                if gen_req_id is not None:
+                    current_state = db.execute(
+                        select(
+                            DraftGenerationRequest.status,
+                            DraftGenerationRequest.lease_token,
+                        ).where(DraftGenerationRequest.id == gen_req_id)
+                    ).first()
+                    if (
+                        current_state is None
+                        or current_state.status != "in_progress"
+                        or current_state.lease_token != claim_lease_token
+                    ):
+                        lease_lost = True
+                        raise DraftGenerationInProgressError(
+                            "Draft generation lease expired or was reclaimed before persistence."
+                        )
+
                 draft = _allocate_and_insert_draft(
                     db,
                     thread_id=thread_id,
@@ -1164,11 +2251,47 @@ def generate_and_persist_draft(
                     model_name=result.model,
                     redacted_prompt=redacted_prompt,
                 )
+                if gen_req_id is not None:
+                    now_done = _utc_now_naive()
+                    complete_res = db.execute(
+                        sa_update(DraftGenerationRequest)
+                        .where(
+                            DraftGenerationRequest.id == gen_req_id,
+                            DraftGenerationRequest.status == "in_progress",
+                            _lease_token_condition(claim_lease_token),
+                        )
+                        .values(
+                            status="completed",
+                            draft_id=draft.id,
+                            lease_expires_at=None,
+                            lease_token=None,
+                            error_type=None,
+                            error_detail=None,
+                            updated_at=now_done,
+                        )
+                    )
+                    if (complete_res.rowcount or 0) != 1:
+                        lease_lost = True
+                        raise DraftGenerationInProgressError(
+                            "Draft generation lease was lost before completion commit."
+                        )
                 db.commit()
-                return draft
+                return draft, True
             except Exception as exc:
                 db.rollback()
-                if isinstance(exc, OutreachEligibilityError):
+                if track_request and not lease_lost:
+                    _mark_generation_request_failed_with_audit(
+                        db,
+                        gen_req_id=gen_req_id,
+                        expected_lease_token=claim_lease_token,
+                        thread_id=thread_id,
+                        draft_type=norm_type,
+                        followup_number=norm_followup,
+                        provider=resolved_provider,
+                        model=resolved_model,
+                        exc=exc,
+                    )
+                elif not track_request and isinstance(exc, OutreachEligibilityError):
                     _record_generation_failure_audit(
                         db,
                         thread_id=thread_id,
@@ -1180,9 +2303,9 @@ def generate_and_persist_draft(
                     )
                 raise
 
-        if _driver_in_transaction(db):
-            with db.begin_nested():
-                return _allocate_and_insert_draft(
+        with _caller_nested_savepoint(db):
+            return (
+                _allocate_and_insert_draft(
                     db,
                     thread_id=thread_id,
                     draft_type=norm_type,
@@ -1192,19 +2315,53 @@ def generate_and_persist_draft(
                     provider_name=result.provider,
                     model_name=result.model,
                     redacted_prompt=redacted_prompt,
-                )
+                ),
+                True,
+            )
 
-        return _allocate_and_insert_draft(
-            db,
-            thread_id=thread_id,
-            draft_type=norm_type,
-            followup_number=norm_followup,
-            subject=subject,
-            body=body,
-            provider_name=result.provider,
-            model_name=result.model,
-            redacted_prompt=redacted_prompt,
-        )
+
+def generate_and_persist_draft(
+    db: Session,
+    thread_id: int,
+    draft_type: str = "initial",
+    followup_number: int | None = None,
+    custom_instructions: str | None = None,
+    provider: LLMProvider | None = None,
+    provider_name: str | None = None,
+    idempotency_key: str | None = None,
+) -> Draft:
+    """Generate, validate, and persist a versioned AI draft for an outreach thread.
+
+    Executes eligibility validation, context assembly, prompt building, external LLM
+    generation, and output validation outside any database write lock. Then enters
+    a serialized write transaction (SQLite BEGIN IMMEDIATE when session is not already
+    in a caller-managed transaction, or a savepoint otherwise) to re-check eligibility,
+    allocate the next monotonic version scoped by (thread, draft_type, followup_number),
+    persist the Draft with redacted generation_prompt, and record an audit_log entry.
+
+    Concurrency guarantees & limitations:
+        - Within a single application process, `_draft_lock_registry` reduces lock contention
+          per thread_id without holding locks during external LLM HTTP calls.
+        - When `idempotency_key` or API/UI `single_flight=True` is active, SQLite-backed
+          `draft_generation_requests` records prevent duplicate LLM calls and replay completed
+          drafts safely across retries and failures.
+        - Across connections/processes, SQLite `BEGIN IMMEDIATE` serializes readers/writers
+          and unique constraints/indexes enforce uniqueness at the database layer.
+        - If a caller passes a session with an already-open transaction, a nested savepoint
+          is used without calling `BEGIN IMMEDIATE` or committing the outer transaction.
+    """
+    draft, _ = generate_and_persist_draft_with_status(
+        db,
+        thread_id=thread_id,
+        draft_type=draft_type,
+        followup_number=followup_number,
+        custom_instructions=custom_instructions,
+        provider=provider,
+        provider_name=provider_name,
+        idempotency_key=idempotency_key,
+        single_flight=False,
+    )
+    return draft
 
 
 def get_outreach_thread(db: Session, thread_id: int) -> OutreachThread | None:
@@ -1214,11 +2371,477 @@ def get_outreach_thread(db: Session, thread_id: int) -> OutreachThread | None:
         .options(
             selectinload(OutreachThread.opportunity).selectinload(Opportunity.company),
             selectinload(OutreachThread.contact).selectinload(Contact.company),
-            selectinload(OutreachThread.selected_email_address),
+            selectinload(OutreachThread.selected_email_address).selectinload(EmailAddress.verifications),
+            selectinload(OutreachThread.drafts),
         )
         .where(OutreachThread.id == thread_id)
     )
     return db.execute(stmt).scalars().first()
+
+
+def count_outreach_threads(
+    db: Session,
+    *,
+    opportunity_id: int | None = None,
+    contact_id: int | None = None,
+    status: str | None = None,
+) -> int:
+    """Return total outreach threads matching optional filters without loading relationships."""
+    normalized_status = normalize_thread_status_filter(status)
+    query = select(func.count()).select_from(OutreachThread)
+    if opportunity_id is not None:
+        query = query.where(OutreachThread.opportunity_id == opportunity_id)
+    if contact_id is not None:
+        query = query.where(OutreachThread.contact_id == contact_id)
+    if normalized_status is not None:
+        query = query.where(OutreachThread.status == normalized_status)
+    return db.scalar(query) or 0
+
+
+def list_outreach_threads(
+    db: Session,
+    skip: int = 0,
+    limit: int = 50,
+    opportunity_id: int | None = None,
+    contact_id: int | None = None,
+    status: str | None = None,
+) -> tuple[list[OutreachThread], int]:
+    """List outreach threads with validated status filtering, eager loading, and pagination."""
+    normalized_status = normalize_thread_status_filter(status)
+    base_query = select(OutreachThread)
+    if opportunity_id is not None:
+        base_query = base_query.where(OutreachThread.opportunity_id == opportunity_id)
+    if contact_id is not None:
+        base_query = base_query.where(OutreachThread.contact_id == contact_id)
+    if normalized_status is not None:
+        base_query = base_query.where(OutreachThread.status == normalized_status)
+
+    total = db.scalar(select(func.count()).select_from(base_query.subquery())) or 0
+    items_stmt = (
+        base_query.options(
+            selectinload(OutreachThread.opportunity).selectinload(Opportunity.company),
+            selectinload(OutreachThread.contact).selectinload(Contact.company),
+            selectinload(OutreachThread.selected_email_address).selectinload(EmailAddress.verifications),
+            selectinload(OutreachThread.drafts),
+        )
+        .order_by(OutreachThread.updated_at.desc(), OutreachThread.id.desc())
+        .offset(max(skip, 0))
+        .limit(limit)
+    )
+    items = db.execute(items_stmt).scalars().all()
+    return list(items), total
+
+
+def _allocate_and_insert_edited_draft(
+    db: Session,
+    *,
+    source_draft_id: int,
+    clean_subject: str,
+    clean_body: str,
+) -> Draft:
+    """Re-verify thread eligibility, allocate next version, and insert an immutable edited Draft."""
+    source = db.get(Draft, source_draft_id)
+    if source is None:
+        raise ValueError(f"Draft {source_draft_id} not found.")
+
+    src_subject = source.subject.strip()
+    src_body = source.body.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if clean_subject == src_subject and clean_body == src_body:
+        raise DraftValidationError(
+            "No changes detected: edited subject and body are identical to the existing draft version."
+        )
+
+    thread = db.get(OutreachThread, source.outreach_thread_id)
+    if thread is None:
+        raise ValueError(f"OutreachThread {source.outreach_thread_id} not found.")
+
+    _validate_thread_for_drafting(db, thread, source.draft_type)
+
+    filters = [
+        Draft.outreach_thread_id == thread.id,
+        Draft.draft_type == source.draft_type,
+    ]
+    if source.followup_number is None:
+        filters.append(Draft.followup_number.is_(None))
+    else:
+        filters.append(Draft.followup_number == source.followup_number)
+
+    current_max = db.scalar(select(func.max(Draft.version)).where(*filters))
+    next_version = (current_max or 0) + 1
+
+    edited_draft = Draft(
+        outreach_thread_id=thread.id,
+        version=next_version,
+        draft_type=source.draft_type,
+        followup_number=source.followup_number,
+        subject=clean_subject,
+        body=clean_body,
+        llm_provider=None,
+        llm_model=None,
+        generation_prompt=None,
+        is_edited=1,
+    )
+    db.add(edited_draft)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        raise DraftVersionConflictError(
+            f"Concurrent draft version conflict for thread {thread.id} ({source.draft_type})."
+        ) from exc
+
+    write_audit_log(
+        db,
+        event_type="draft_edited",
+        description=f"Edited {source.draft_type} draft into v{next_version} for outreach thread #{thread.id}",
+        entity_type="draft",
+        entity_id=edited_draft.id,
+        metadata={
+            "thread_id": thread.id,
+            "source_draft_id": source_draft_id,
+            "draft_id": edited_draft.id,
+            "version": next_version,
+            "draft_type": source.draft_type,
+            "followup_number": source.followup_number,
+            "is_edited": True,
+        },
+    )
+    return edited_draft
+
+
+def edit_and_persist_draft(
+    db: Session,
+    draft_id: int,
+    subject: str,
+    body: str,
+) -> Draft:
+    """Create a new immutable edited Draft version while preserving all historical drafts.
+
+    Validates source existence, structural rules (length, 3 paragraphs, single-line
+    subject, absence of unresolved placeholders), rejection of identical no-op edits,
+    thread status, and recipient eligibility. Allocates `MAX(version) + 1` safely inside
+    a serialized write transaction with `is_edited=1`, `llm_provider=None`,
+    `llm_model=None`, and `generation_prompt=None`.
+    """
+    caller_managed_tx = _has_caller_managed_transaction(db)
+
+    source = db.get(Draft, draft_id)
+    if source is None:
+        raise ValueError(f"Draft {draft_id} not found.")
+
+    if not isinstance(subject, str) or not isinstance(body, str):
+        raise DraftValidationError("Edited draft subject and body must be strings.")
+
+    clean_subject = subject.strip()
+    clean_body = body.replace("\r\n", "\n").replace("\r", "\n").strip()
+    validate_draft(clean_subject, clean_body)
+
+    src_subject = source.subject.strip()
+    src_body = source.body.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if clean_subject == src_subject and clean_body == src_body:
+        raise DraftValidationError(
+            "No changes detected: edited subject and body are identical to the existing draft version."
+        )
+
+    thread = db.get(OutreachThread, source.outreach_thread_id)
+    if thread is None:
+        raise ValueError(f"OutreachThread {source.outreach_thread_id} not found.")
+
+    _validate_thread_for_drafting(db, thread, source.draft_type)
+    target_thread_id = thread.id
+
+    with _draft_lock_registry.lock(target_thread_id):
+        if not caller_managed_tx:
+            if db.in_transaction():
+                db.rollback()
+            try:
+                if not db.in_transaction():
+                    db.execute(text("BEGIN IMMEDIATE"))
+                db.expire_all()
+                new_draft = _allocate_and_insert_edited_draft(
+                    db,
+                    source_draft_id=draft_id,
+                    clean_subject=clean_subject,
+                    clean_body=clean_body,
+                )
+                db.commit()
+                return new_draft
+            except Exception:
+                db.rollback()
+                raise
+
+        with _caller_nested_savepoint(db):
+            return _allocate_and_insert_edited_draft(
+                db,
+                source_draft_id=draft_id,
+                clean_subject=clean_subject,
+                clean_body=clean_body,
+            )
+
+
+@dataclass(frozen=True)
+class ThreadEligibilitySummary:
+    """Eligibility summary for an existing outreach thread and its selected recipient."""
+
+    recipient_eligible: bool
+    can_generate_initial: bool
+    can_generate_followup: bool
+    reason: str | None
+    verification_status: str | None
+    is_verification_usable: bool
+
+
+@dataclass(frozen=True)
+class EmailEligibilityOption:
+    """Candidate recipient email eligibility summary for UI display."""
+
+    email: EmailAddress
+    verification: EmailVerification | None
+    is_eligible: bool
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class CandidateContactOutreach:
+    """Contact linked to or employed at an opportunity with outreach initialization status."""
+
+    contact: Contact
+    existing_thread: OutreachThread | None
+    email_options: tuple[EmailEligibilityOption, ...]
+    suppression_reason: str | None
+
+
+@dataclass(frozen=True)
+class CandidateOpportunityOutreach:
+    """Active opportunity candidate for a contact with existing-thread status."""
+
+    opportunity: Opportunity
+    existing_thread: OutreachThread | None
+    suppression_reason: str | None
+
+
+def get_thread_eligibility_summary(db: Session, thread: OutreachThread) -> ThreadEligibilitySummary:
+    """Assess thread drafting eligibility, verification status, and clear block reason."""
+    latest_verif = get_latest_verification(db, thread.selected_email_address_id)
+    verification_status = latest_verif.status if latest_verif else None
+    is_usable, _ = is_address_usable(db, thread.selected_email_address_id)
+
+    try:
+        # Validate thread status & recipient rules (use 'followup' first so 'sent' threads still report recipient health)
+        _validate_thread_for_drafting(db, thread, draft_type="followup")
+    except OutreachEligibilityError as exc:
+        return ThreadEligibilitySummary(
+            recipient_eligible=False,
+            can_generate_initial=False,
+            can_generate_followup=False,
+            reason=str(exc),
+            verification_status=verification_status,
+            is_verification_usable=is_usable,
+        )
+
+    can_initial = thread.status != "sent"
+    reason = (
+        "Initial outreach has already been sent; only follow-up drafts can be generated."
+        if not can_initial
+        else None
+    )
+    return ThreadEligibilitySummary(
+        recipient_eligible=True,
+        can_generate_initial=can_initial,
+        can_generate_followup=True,
+        reason=reason,
+        verification_status=verification_status,
+        is_verification_usable=is_usable,
+    )
+
+
+def assess_email_eligibility(
+    db: Session,
+    *,
+    opp: Opportunity | None,
+    contact: Contact,
+    email_obj: EmailAddress,
+) -> EmailEligibilityOption:
+    """Evaluate multi-level suppression and Reoon verification eligibility for an email option."""
+    latest_verif = get_latest_verification(db, email_obj.id)
+    usable, unusable_reason = is_address_usable(db, email_obj.id)
+
+    block_reason: str | None = None
+    if contact.suppressed:
+        block_reason = "Contact is suppressed."
+    elif opp is not None and opp.company is not None and opp.company.suppressed:
+        block_reason = "Opportunity organization is suppressed."
+    elif contact.company is not None and contact.company.suppressed:
+        block_reason = "Contact organization is suppressed."
+    elif email_obj.suppressed:
+        block_reason = email_obj.suppressed_reason or "Email address is suppressed."
+    elif not usable:
+        block_reason = unusable_reason
+
+    return EmailEligibilityOption(
+        email=email_obj,
+        verification=latest_verif,
+        is_eligible=block_reason is None,
+        reason=block_reason,
+    )
+
+
+def get_opportunity_outreach_panel_data(
+    db: Session,
+    opportunity_id: int,
+) -> tuple[list[OutreachThread], list[CandidateContactOutreach]]:
+    """Retrieve existing outreach threads and candidate contacts for an opportunity UI panel."""
+    opp = db.execute(
+        select(Opportunity)
+        .options(selectinload(Opportunity.company))
+        .where(Opportunity.id == opportunity_id)
+    ).scalars().first()
+    if opp is None:
+        return [], []
+
+    threads, _ = list_outreach_threads(db, skip=0, limit=100, opportunity_id=opportunity_id)
+    thread_by_contact = {t.contact_id: t for t in threads}
+
+    linked_contacts = list(
+        db.execute(
+            select(Contact)
+            .join(OpportunityContact, OpportunityContact.contact_id == Contact.id)
+            .options(
+                selectinload(Contact.company),
+                selectinload(Contact.emails).selectinload(EmailAddress.verifications),
+            )
+            .where(OpportunityContact.opportunity_id == opportunity_id)
+            .order_by(Contact.full_name.asc())
+        ).scalars().all()
+    )
+
+    company_contacts: list[Contact] = []
+    if opp.company_id is not None:
+        company_contacts = list(
+            db.execute(
+                select(Contact)
+                .options(
+                    selectinload(Contact.company),
+                    selectinload(Contact.emails).selectinload(EmailAddress.verifications),
+                )
+                .where(Contact.company_id == opp.company_id)
+                .order_by(Contact.full_name.asc())
+            ).scalars().all()
+        )
+
+    merged_contacts: list[Contact] = []
+    seen_contact_ids: set[int] = set()
+    for contact in linked_contacts + company_contacts:
+        if contact.id not in seen_contact_ids:
+            seen_contact_ids.add(contact.id)
+            merged_contacts.append(contact)
+
+    candidates: list[CandidateContactOutreach] = []
+    for contact in merged_contacts:
+        suppression_reason: str | None = None
+        if contact.suppressed:
+            suppression_reason = "Contact is suppressed from outreach."
+        elif opp.company is not None and opp.company.suppressed:
+            suppression_reason = "Opportunity organization is suppressed from outreach."
+        elif contact.company is not None and contact.company.suppressed:
+            suppression_reason = "Contact organization is suppressed from outreach."
+
+        email_options = tuple(
+            assess_email_eligibility(db, opp=opp, contact=contact, email_obj=em)
+            for em in (contact.emails or [])
+        )
+        candidates.append(
+            CandidateContactOutreach(
+                contact=contact,
+                existing_thread=thread_by_contact.get(contact.id),
+                email_options=email_options,
+                suppression_reason=suppression_reason,
+            )
+        )
+
+    return threads, candidates
+
+
+def get_contact_outreach_panel_data(
+    db: Session,
+    contact_id: int,
+) -> tuple[
+    list[OutreachThread],
+    list[EmailEligibilityOption],
+    list[CandidateOpportunityOutreach],
+]:
+    """Retrieve threads, email eligibility options, and candidate opportunities for a contact UI panel."""
+    contact = db.execute(
+        select(Contact)
+        .options(
+            selectinload(Contact.company),
+            selectinload(Contact.emails).selectinload(EmailAddress.verifications),
+        )
+        .where(Contact.id == contact_id)
+    ).scalars().first()
+    if contact is None:
+        return [], [], []
+
+    threads, _ = list_outreach_threads(db, skip=0, limit=100, contact_id=contact_id)
+    thread_by_opp = {t.opportunity_id: t for t in threads}
+
+    email_options = [
+        assess_email_eligibility(db, opp=None, contact=contact, email_obj=em)
+        for em in (contact.emails or [])
+    ]
+
+    linked_opps = list(
+        db.execute(
+            select(Opportunity)
+            .join(OpportunityContact, OpportunityContact.opportunity_id == Opportunity.id)
+            .options(selectinload(Opportunity.company))
+            .where(OpportunityContact.contact_id == contact_id)
+            .order_by(Opportunity.created_at.desc())
+        ).scalars().all()
+    )
+
+    company_opps: list[Opportunity] = []
+    if contact.company_id is not None:
+        company_opps = list(
+            db.execute(
+                select(Opportunity)
+                .options(selectinload(Opportunity.company))
+                .where(Opportunity.company_id == contact.company_id)
+                .order_by(Opportunity.created_at.desc())
+            ).scalars().all()
+        )
+
+    all_active_opps = list(
+        db.execute(
+            select(Opportunity)
+            .options(selectinload(Opportunity.company))
+            .where(Opportunity.status == "active")
+            .order_by(Opportunity.created_at.desc())
+            .limit(50)
+        ).scalars().all()
+    )
+
+    candidate_opps: list[CandidateOpportunityOutreach] = []
+    seen_opp_ids: set[int] = set()
+    for opp in linked_opps + company_opps + all_active_opps:
+        if opp.id in seen_opp_ids:
+            continue
+        seen_opp_ids.add(opp.id)
+        opp_suppression: str | None = None
+        if contact.suppressed:
+            opp_suppression = "Contact is suppressed from outreach."
+        elif opp.company is not None and opp.company.suppressed:
+            opp_suppression = f"Organization '{opp.company.name}' is suppressed."
+        elif contact.company is not None and contact.company.suppressed:
+            opp_suppression = f"Contact organization '{contact.company.name}' is suppressed."
+        candidate_opps.append(
+            CandidateOpportunityOutreach(
+                opportunity=opp,
+                existing_thread=thread_by_opp.get(opp.id),
+                suppression_reason=opp_suppression,
+            )
+        )
+
+    return threads, email_options, candidate_opps
 
 
 def get_draft(db: Session, draft_id: int) -> Draft | None:
