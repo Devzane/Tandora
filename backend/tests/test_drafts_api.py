@@ -33,9 +33,14 @@ from app.models.opportunity import Opportunity
 from app.models.outreach_thread import OutreachThread
 from app.services.draft_service import (
     DraftGenerationInProgressError,
+    DraftVersionConflictError,
     edit_and_persist_draft,
     generate_and_persist_draft,
     generate_and_persist_draft_with_status,
+    get_draft_lock_registry,
+    get_opportunity_outreach_panel_data,
+    get_thread_eligibility_summaries,
+    get_thread_eligibility_summary,
     initialize_outreach_thread,
     recover_stale_generation_requests,
     renew_generation_lease,
@@ -2231,6 +2236,429 @@ def test_lease_renewal_safety_reclaim_rejection_and_failed_renewal_abort(test_db
     assert draft_ok.version == 1
     assert spy_renew.call_count == 1
     assert observed_in_tx_during_llm == [False]
+
+
+def test_startup_recovery_closes_sessions_without_leaks():
+    """Startup stale recovery closes generator, context-manager, direct-session, and SessionLocal resources even on error."""
+    from contextlib import contextmanager
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = os.path.join(tmpdir, "session_leak_check.db")
+        file_engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
+
+        @event.listens_for(file_engine, "connect")
+        def _pragmas(conn, _):
+            cur = conn.cursor()
+            cur.execute("PRAGMA foreign_keys=ON;")
+            cur.execute("PRAGMA journal_mode=WAL;")
+            ensure_audit_log_triggers(cur)
+            cur.close()
+
+        Base.metadata.create_all(file_engine)
+        SessionMaker = sessionmaker(autocommit=False, autoflush=False, bind=file_engine)
+
+        def _tracked_session():
+            sess = SessionMaker()
+            orig_close = sess.close
+            state = {"closed": 0}
+
+            def _wrapped_close():
+                state["closed"] += 1
+                orig_close()
+
+            sess.close = _wrapped_close
+            return sess, state
+
+        # 1. Direct non-generator session override (previously leaked!) - normal and exception paths
+        direct_sessions: list[dict] = []
+
+        def direct_override():
+            sess, state = _tracked_session()
+            direct_sessions.append(state)
+            return sess
+
+        app.dependency_overrides[get_db] = direct_override
+        try:
+            assert run_startup_stale_generation_recovery() == 0
+            assert direct_sessions[0]["closed"] == 1
+            assert file_engine.pool.checkedout() == 0
+
+            with patch(
+                "app.main.recover_stale_generation_requests_if_ready",
+                side_effect=RuntimeError("Boom during direct recovery"),
+            ):
+                with pytest.raises(RuntimeError, match="Boom during direct recovery"):
+                    run_startup_stale_generation_recovery()
+            assert direct_sessions[1]["closed"] == 1
+            assert file_engine.pool.checkedout() == 0
+        finally:
+            app.dependency_overrides.clear()
+
+        # 2. Generator override - normal and exception paths
+        gen_sessions: list[dict] = []
+
+        def gen_override():
+            sess, state = _tracked_session()
+            gen_sessions.append(state)
+            try:
+                yield sess
+            except Exception:
+                state["rolled_back"] = True
+                sess.rollback()
+                raise
+            finally:
+                sess.close()
+
+        app.dependency_overrides[get_db] = gen_override
+        try:
+            assert run_startup_stale_generation_recovery() == 0
+            assert gen_sessions[0]["closed"] == 1
+            assert file_engine.pool.checkedout() == 0
+
+            with patch(
+                "app.main.recover_stale_generation_requests_if_ready",
+                side_effect=RuntimeError("Boom during generator recovery"),
+            ):
+                with pytest.raises(RuntimeError, match="Boom during generator recovery"):
+                    run_startup_stale_generation_recovery()
+            assert gen_sessions[1]["closed"] == 1
+            assert gen_sessions[1].get("rolled_back") is True
+            assert file_engine.pool.checkedout() == 0
+        finally:
+            app.dependency_overrides.clear()
+
+        # 3. Context-manager override
+        cm_sessions: list[dict] = []
+
+        @contextmanager
+        def cm_override():
+            sess, state = _tracked_session()
+            cm_sessions.append(state)
+            try:
+                yield sess
+            finally:
+                sess.close()
+
+        app.dependency_overrides[get_db] = cm_override
+        try:
+            assert run_startup_stale_generation_recovery() == 0
+            assert cm_sessions[0]["closed"] == 1
+            assert file_engine.pool.checkedout() == 0
+        finally:
+            app.dependency_overrides.clear()
+
+        # 4. Default SessionLocal path closes unconditionally even if recovery fails
+        sl_sessions: list[dict] = []
+
+        def sl_factory():
+            sess, state = _tracked_session()
+            sl_sessions.append(state)
+            return sess
+
+        with patch("app.main.SessionLocal", side_effect=sl_factory):
+            assert run_startup_stale_generation_recovery() == 0
+            assert sl_sessions[0]["closed"] == 1
+            assert file_engine.pool.checkedout() == 0
+
+        file_engine.dispose()
+
+
+def test_phase1_and_phase2_failure_auditing_consistency(test_db):
+    """Phase 2 failures audit consistently with Phase 1 and never self-deadlock when track_request=True."""
+    _, opp, contact, email_obj = _seed_api_prospect(test_db)
+    thread = initialize_outreach_thread(test_db, opp.id, contact.id, email_obj.id)
+
+    mock_provider = MagicMock()
+    mock_provider.model = "gemini-3.5-flash-lite"
+    mock_provider.generate.return_value = MagicMock(
+        text=_valid_llm_json("Phase 2 Persistence Fail Test"),
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+    )
+
+    # 1. track_request=False: Phase 2 non-eligibility failure (DraftVersionConflictError) MUST write failure audit
+    with patch(
+        "app.services.draft_service._allocate_and_insert_draft",
+        side_effect=DraftVersionConflictError("Simulated Phase 2 version conflict"),
+    ):
+        with pytest.raises(DraftVersionConflictError):
+            generate_and_persist_draft(test_db, thread.id, provider=mock_provider)
+
+    assert test_db.query(Draft).filter(Draft.outreach_thread_id == thread.id).count() == 0
+    untracked_audits = (
+        test_db.execute(
+            select(AuditLog)
+            .where(AuditLog.entity_id == thread.id, AuditLog.event_type == "draft_generation_failed")
+            .order_by(AuditLog.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    assert len(untracked_audits) == 1
+    assert json.loads(untracked_audits[0].metadata_json or "{}")["error_type"] == "DraftVersionConflictError"
+    assert get_draft_lock_registry().active_lock_count() == 0
+
+    # 2. track_request=True: Phase 2 failure MUST transition in_progress -> failed + write audit WITHOUT deadlocking
+    with patch(
+        "app.services.draft_service._allocate_and_insert_draft",
+        side_effect=DraftVersionConflictError("Simulated tracked Phase 2 conflict"),
+    ):
+        with pytest.raises(DraftVersionConflictError):
+            generate_and_persist_draft_with_status(
+                test_db,
+                thread.id,
+                idempotency_key="phase2-fail-retry-key",
+                provider=mock_provider,
+                single_flight=True,
+            )
+
+    assert get_draft_lock_registry().active_lock_count() == 0
+    test_db.expire_all()
+    req_row = (
+        test_db.execute(
+            select(DraftGenerationRequest).where(
+                DraftGenerationRequest.outreach_thread_id == thread.id,
+                DraftGenerationRequest.idempotency_key == "phase2-fail-retry-key",
+            )
+        )
+        .scalars()
+        .one()
+    )
+    assert req_row.status == "failed"
+    assert req_row.lease_expires_at is None
+    assert req_row.lease_token is None
+    assert req_row.error_type == "DraftVersionConflictError"
+
+    tracked_audits = (
+        test_db.execute(
+            select(AuditLog)
+            .where(AuditLog.entity_id == thread.id, AuditLog.event_type == "draft_generation_failed")
+            .order_by(AuditLog.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    assert len(tracked_audits) == 2
+
+    # Subsequent retry of same key succeeds cleanly
+    recovered_draft, created = generate_and_persist_draft_with_status(
+        test_db,
+        thread.id,
+        idempotency_key="phase2-fail-retry-key",
+        provider=mock_provider,
+        single_flight=True,
+    )
+    assert created is True
+    assert recovered_draft.version == 1
+
+
+def test_thread_list_serialization_avoids_n_plus_1_queries():
+    """API/UI thread listing, un-eager thread batching, and panel helpers scale O(1) cleanly without N+1 queries."""
+    from contextlib import contextmanager
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = os.path.join(tmpdir, "query_count_check.db")
+        file_engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
+
+        @event.listens_for(file_engine, "connect")
+        def _pragmas(conn, _):
+            cur = conn.cursor()
+            cur.execute("PRAGMA foreign_keys=ON;")
+            cur.execute("PRAGMA journal_mode=WAL;")
+            ensure_audit_log_triggers(cur)
+            cur.close()
+
+        Base.metadata.create_all(file_engine)
+        SessionMaker = sessionmaker(autocommit=False, autoflush=False, bind=file_engine)
+
+        queries: list[str] = []
+
+        @event.listens_for(file_engine, "before_cursor_execute")
+        def _count_queries(_conn, _cursor, statement, _params, _context, _executemany):
+            queries.append(statement)
+
+        @contextmanager
+        def _capture_selects():
+            start = len(queries)
+            yield
+            # Mutated externally via captured slice
+            capture_box[:] = [q for q in queries[start:] if q.lstrip().upper().startswith("SELECT")]
+
+        capture_box: list[str] = []
+
+        def override_db():
+            db = SessionMaker()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        def _seed_batch(db, count_to_add: int, start_idx: int) -> tuple[int, list[int]]:
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            comp = Company(name=f"Batch Org {start_idx}", type="employer")
+            db.add(comp)
+            db.flush()
+            opp = Opportunity(company_id=comp.id, type="employment", title=f"Batch Opp {start_idx}", status="active")
+            db.add(opp)
+            db.flush()
+
+            thread_ids: list[int] = []
+            statuses_cycle = ["safe", "catch-all", "role_account", "expired", "unverified", "suppressed_email", "sent"]
+            for i in range(count_to_add):
+                idx = start_idx + i
+                mode = statuses_cycle[idx % len(statuses_cycle)]
+                c = Contact(
+                    company_id=comp.id,
+                    first_name=f"Batch{idx}",
+                    last_name="User",
+                    full_name=f"Batch{idx} User",
+                )
+                db.add(c)
+                db.flush()
+                em = EmailAddress(
+                    contact_id=c.id,
+                    address=f"batch{idx}@example.com",
+                    source="manual",
+                    suppressed=0,
+                )
+                db.add(em)
+                db.flush()
+                # Add usable safe verification first so thread initializes, then test post-init state variants
+                db.add(
+                    EmailVerification(
+                        email_address_id=em.id,
+                        status="safe",
+                        credits_used=1,
+                        verified_at=now - timedelta(days=5),
+                        expires_at=now + timedelta(days=25),
+                    )
+                )
+                db.commit()
+                th = initialize_outreach_thread(db, opp.id, c.id, em.id)
+                if mode in ("catch-all", "role_account"):
+                    db.add(
+                        EmailVerification(
+                            email_address_id=em.id,
+                            status=mode,
+                            credits_used=1,
+                            verified_at=now - timedelta(hours=1),
+                            expires_at=now + timedelta(days=29),
+                        )
+                    )
+                elif mode == "expired":
+                    ver = db.execute(
+                        select(EmailVerification).where(EmailVerification.email_address_id == em.id)
+                    ).scalars().one()
+                    ver.expires_at = now - timedelta(days=1)
+                elif mode == "unverified":
+                    db.execute(
+                        text("DELETE FROM email_verifications WHERE email_address_id = :eid"),
+                        {"eid": em.id},
+                    )
+                elif mode == "suppressed_email":
+                    em.suppressed = 1
+                    em.suppressed_reason = "Manual opt-out"
+                elif mode == "sent":
+                    th.status = "sent"
+                db.commit()
+                thread_ids.append(th.id)
+            return opp.id, thread_ids
+
+        app.dependency_overrides[get_db] = override_db
+        try:
+            with TestClient(app) as tc:
+                seed_db = SessionMaker()
+                try:
+                    opp1_id, ids_2 = _seed_batch(seed_db, 2, 0)
+                finally:
+                    seed_db.close()
+
+                # Measure baseline query counts with N=2 threads
+                with _capture_selects():
+                    api_2 = tc.get("/api/v1/outreach-threads?size=50")
+                    assert api_2.status_code == 200
+                    assert api_2.json()["total"] == 2
+                api_count_2 = len(capture_box)
+
+                with _capture_selects():
+                    ui_2 = tc.get("/outreach-threads")
+                    assert ui_2.status_code == 200
+                ui_count_2 = len(capture_box)
+
+                bare_db_2 = SessionMaker()
+                try:
+                    bare_threads_2 = bare_db_2.execute(select(OutreachThread)).scalars().all()
+                    with _capture_selects():
+                        bare_map_2 = get_thread_eligibility_summaries(bare_db_2, bare_threads_2)
+                    bare_count_2 = len(capture_box)
+                finally:
+                    bare_db_2.close()
+
+                # Seed 13 more threads -> total N=15 mixed states across same/multiple orgs
+                seed_db2 = SessionMaker()
+                try:
+                    opp2_id, ids_13 = _seed_batch(seed_db2, 13, 2)
+                finally:
+                    seed_db2.close()
+
+                with _capture_selects():
+                    api_15 = tc.get("/api/v1/outreach-threads?size=50")
+                    assert api_15.status_code == 200
+                    api_items_15 = api_15.json()["items"]
+                    assert len(api_items_15) == 15
+                api_selects_15 = list(capture_box)
+                api_count_15 = len(api_selects_15)
+
+                with _capture_selects():
+                    ui_15 = tc.get("/outreach-threads")
+                    assert ui_15.status_code == 200
+                ui_selects_15 = list(capture_box)
+                ui_count_15 = len(ui_selects_15)
+
+                bare_db_15 = SessionMaker()
+                try:
+                    bare_threads_15 = bare_db_15.execute(select(OutreachThread)).scalars().all()
+                    with _capture_selects():
+                        bare_map_15 = get_thread_eligibility_summaries(bare_db_15, bare_threads_15)
+                    bare_count_15 = len(capture_box)
+
+                    # Verify 100% parity between batched API serialization and single-thread summary across all 15 states
+                    for item in api_items_15:
+                        th_obj = bare_db_15.get(OutreachThread, item["id"])
+                        single = get_thread_eligibility_summary(bare_db_15, th_obj)
+                        assert item["is_recipient_eligible"] == single.recipient_eligible
+                        assert item["email_verification_status"] == single.verification_status
+                        assert item["eligibility_error"] == single.reason
+                        assert bare_map_15[item["id"]] == single
+                finally:
+                    bare_db_15.close()
+
+                # Constant O(1) query count regardless of N=2 vs N=15 (6 bounded IN queries: opp, opp.company, contact, contact.company, email, verifications)
+                assert api_count_15 == api_count_2
+                assert ui_count_15 == ui_count_2
+                assert bare_count_15 == bare_count_2
+                assert bare_count_15 <= 6
+                assert sum("FROM email_verifications" in q for q in api_selects_15) <= 1
+                assert sum("FROM email_verifications" in q for q in ui_selects_15) <= 1
+
+                # Verify opportunity outreach panel also runs O(1) verification queries across 2 vs 13 contacts
+                p_db = SessionMaker()
+                try:
+                    with _capture_selects():
+                        get_opportunity_outreach_panel_data(p_db, opp1_id)
+                    panel_count_2 = len(capture_box)
+
+                    with _capture_selects():
+                        get_opportunity_outreach_panel_data(p_db, opp2_id)
+                    panel_count_13 = len(capture_box)
+
+                    assert panel_count_13 == panel_count_2
+                finally:
+                    p_db.close()
+        finally:
+            app.dependency_overrides.clear()
+            file_engine.dispose()
+
 
 
 
