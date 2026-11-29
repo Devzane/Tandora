@@ -17,8 +17,9 @@
       <a href="/organizations" class="{% if active_tab == 'organizations' %}active{% endif %}">Organizations</a>
       <a href="/opportunities" class="{% if active_tab == 'opportunities' %}active{% endif %}">Opportunities</a>
       <a href="/contacts" class="{% if active_tab == 'contacts' %}active{% endif %}">Contacts</a>
+      <a href="/outreach-threads" class="{% if active_tab == 'outreach' %}active{% endif %}">Outreach</a>
       <a href="/suppressions" class="{% if active_tab == 'suppressions' %}active{% endif %}">Suppressions</a>
-      <a href="/docs" target="_blank" style="color: var(--text-muted); font-size: 0.85rem;">API Docs &nearr;</a>
+      <a href="/docs" target="_blank" class="nav-link-muted">API Docs &nearr;</a>
     </nav>
   </header>
 
@@ -29,5 +30,6 @@
   <footer>
     <p>Tandora v0.1.0 &bull; Local Windows 11 Outreach Engine &bull; Strictly bound to 127.0.0.1:8000</p>
   </footer>
+  <script src="/static/js/outreach.js" defer></script>
 </body>
 </html>
