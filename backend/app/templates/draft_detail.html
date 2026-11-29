@@ -1,0 +1,204 @@
+{% extends "base.html" %}
+
+{% block title %}Draft v{{ draft.version }} (Thread #{{ thread.id }}) — Tandora{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>
+      {% if draft.draft_type == 'followup' %}Follow-up #{{ draft.followup_number }}{% else %}Initial{% endif %}
+      Draft &bull; v{{ draft.version }}
+    </h1>
+    <p class="text-muted-sm">
+      Thread: <a href="/outreach-threads/{{ thread.id }}" class="link-primary-strong">#{{ thread.id }}</a>
+      &bull; Contact: {{ thread.contact.full_name }}
+      &bull; Recipient: <code>{{ thread.selected_email_address.address if thread.selected_email_address else '-' }}</code>
+    </p>
+  </div>
+  <div class="actions">
+    <a href="/outreach-threads/{{ thread.id }}" class="btn btn-secondary">&larr; Back to Thread Workspace</a>
+  </div>
+</div>
+
+{% if notice %}
+<div class="alert alert-{{ notice[0] }}" role="status">
+  {{ notice[1] }}
+</div>
+{% endif %}
+
+{% if error_message %}
+<div class="alert alert-danger" role="alert">
+  <strong>Validation / Eligibility Error:</strong> {{ error_message }}
+</div>
+{% endif %}
+
+{% if not eligibility.recipient_eligible or (draft.draft_type == 'initial' and not eligibility.can_generate_initial) %}
+<div class="alert alert-danger" role="alert">
+  <strong>Editing Blocked:</strong> {{ eligibility.reason }}
+</div>
+{% endif %}
+
+<div class="workspace-split">
+  <!-- Left Column: Immutable Snapshot & Version Switcher -->
+  <div>
+    <div class="panel">
+      <div class="panel-header">
+        <span>Immutable Draft Snapshot (ID #{{ draft.id }})</span>
+        {% if draft.is_edited %}
+          <span class="badge badge-warning">MANUALLY EDITED</span>
+        {% else %}
+          <span class="badge badge-info">AI GENERATED</span>
+        {% endif %}
+      </div>
+
+      <div class="outreach-grid">
+        <div>
+          <div class="meta-label">Sequence Type</div>
+          <div class="meta-value">
+            {% if draft.draft_type == 'followup' %}Follow-up #{{ draft.followup_number }}{% else %}Initial{% endif %}
+          </div>
+        </div>
+        <div>
+          <div class="meta-label">Version</div>
+          <div class="meta-value"><code>v{{ draft.version }}</code></div>
+        </div>
+        <div>
+          <div class="meta-label">LLM Provider / Model</div>
+          <div class="meta-value">
+            {% if draft.llm_provider %}
+              {{ draft.llm_provider }} ({{ draft.llm_model or '-' }})
+            {% else %}
+              None (Manual Edit)
+            {% endif %}
+          </div>
+        </div>
+        <div>
+          <div class="meta-label">Created At</div>
+          <div class="meta-value text-muted-sm">{{ draft.created_at.strftime('%Y-%m-%d %H:%M UTC') }}</div>
+        </div>
+      </div>
+
+      <div class="draft-preview-box">
+        <div class="draft-subject-line">Subject: {{ draft.subject }}</div>
+        <div class="draft-body-preview">{{ draft.body }}</div>
+      </div>
+
+      <details>
+        <summary class="link-primary-strong">Redacted Prompt Metadata</summary>
+        {% if draft.generation_prompt %}
+          <div class="draft-prompt-box">{{ draft.generation_prompt }}</div>
+        {% else %}
+          <p class="text-muted-sm">No generation prompt stored (manual human edit).</p>
+        {% endif %}
+      </details>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header">All Versions in This Sequence ({{ sequence_versions | length }})</div>
+      <table>
+        <thead>
+          <tr>
+            <th>Version</th>
+            <th>Source</th>
+            <th>Subject</th>
+            <th>Created</th>
+            <th>Inspect</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for v in sequence_versions | reverse %}
+          <tr {% if v.id == draft.id %}class="row-active-version"{% endif %}>
+            <td><code>v{{ v.version }}</code></td>
+            <td>
+              {% if v.is_edited %}
+                <span class="badge badge-warning">Edited</span>
+              {% else %}
+                <span class="badge badge-info">{{ v.llm_provider or 'ai' }}</span>
+              {% endif %}
+            </td>
+            <td>{{ v.subject }}</td>
+            <td class="text-muted-xs">{{ v.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+            <td>
+              {% if v.id == draft.id %}
+                <span class="badge badge-neutral">Viewing</span>
+              {% else %}
+                <a href="/outreach-threads/{{ thread.id }}/drafts/{{ v.id }}" class="btn btn-secondary btn-sm">Open</a>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Right Column: Edit Form Creating New Immutable Version -->
+  <div class="panel">
+    <div class="panel-header">
+      <span>Edit Draft (Creates New Immutable Version)</span>
+      <span class="badge badge-neutral">v{{ draft.version }} Remains Unchanged</span>
+    </div>
+    <p class="text-muted-sm">
+      Saving changes never mutates draft v{{ draft.version }}. A new version will be created with <code>is_edited = True</code>, <code>llm_provider = None</code>, and strict 3-paragraph structural validation.
+    </p>
+
+    {% set can_edit = eligibility.recipient_eligible and (draft.draft_type != 'initial' or eligibility.can_generate_initial) %}
+    <form
+      action="/outreach-threads/{{ thread.id }}/drafts/{{ draft.id }}/edit"
+      method="POST"
+      data-outreach-form="true"
+      data-draft-edit-form="true"
+      data-initial-subject="{{ draft.subject }}"
+      data-initial-body="{{ draft.body }}"
+    >
+      <div class="form-group">
+        <label for="edit-subject">Subject Line ({{ subject_min }}&ndash;{{ subject_max }} chars, single line) *</label>
+        <input
+          id="edit-subject"
+          type="text"
+          name="subject"
+          value="{{ form_subject }}"
+          class="form-control"
+          maxlength="{{ subject_max }}"
+          required
+          data-draft-subject="true"
+          {% if not can_edit %}disabled{% endif %}
+        >
+      </div>
+
+      <div class="form-group">
+        <label for="edit-body">Email Body ({{ body_min }}&ndash;{{ body_max }} chars, exact {{ required_paragraphs }} paragraphs separated by blank lines) *</label>
+        <textarea
+          id="edit-body"
+          name="body"
+          class="form-control draft-textarea"
+          maxlength="{{ body_max }}"
+          required
+          data-draft-body="true"
+          {% if not can_edit %}disabled{% endif %}
+        >{{ form_body }}</textarea>
+      </div>
+
+      <div class="editor-metrics">
+        <span id="draft-subject-count" class="metric-chip">{{ form_subject | length }} / {{ subject_max }} chars</span>
+        <span id="draft-body-count" class="metric-chip">{{ form_body | length }} / {{ body_max }} chars</span>
+        <span id="draft-paragraph-count" class="metric-chip">3 paragraphs required</span>
+        <span id="draft-change-state" class="metric-chip">Edits create a new version</span>
+      </div>
+
+      <button
+        type="submit"
+        class="btn btn-primary"
+        data-loading-label="Saving New Version..."
+        {% if not can_edit %}disabled{% endif %}
+      >
+        Save as New Version
+      </button>
+
+      <div class="loading-indicator" data-loading-indicator="true" aria-live="polite">
+        Validating draft structure and persisting new immutable version...
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
