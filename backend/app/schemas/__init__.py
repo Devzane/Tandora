@@ -37,6 +37,18 @@ from app.schemas.email_verification import (
     CatchAllApprovalResponse,
     VerificationStatsResponse,
 )
+from app.schemas.draft import (
+    AssembledContextResponse,
+    CompanyContextSchema,
+    ContactContextSchema,
+    DraftEditRequest,
+    DraftGenerateRequest,
+    DraftResponse,
+    LinkedInEvidenceSchema,
+    OpportunityContextSchema,
+    OutreachThreadCreate,
+    OutreachThreadResponse,
+)
 
 __all__ = [
     "PaginatedResponse",
@@ -67,4 +79,14 @@ __all__ = [
     "EmailVerificationResponse",
     "CatchAllApprovalResponse",
     "VerificationStatsResponse",
+    "AssembledContextResponse",
+    "CompanyContextSchema",
+    "ContactContextSchema",
+    "DraftEditRequest",
+    "DraftGenerateRequest",
+    "DraftResponse",
+    "LinkedInEvidenceSchema",
+    "OpportunityContextSchema",
+    "OutreachThreadCreate",
+    "OutreachThreadResponse",
 ]
