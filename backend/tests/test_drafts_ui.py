@@ -763,3 +763,108 @@ def test_ui_contact_entry_followup_generation_and_suppressed_block_states(client
     blocked_detail = client.get(f"/outreach-threads/{thread_id}/drafts/{fu_draft.id}")
     assert blocked_detail.status_code == 200
     assert "Editing Blocked:" in blocked_detail.text
+
+
+def test_ui_malicious_draft_content_escaped_across_all_templates(client, test_db):
+    """Malicious HTML/script/attribute/SSTI payloads inside draft subject/body escape safely across all templates."""
+    _, opp, contact, email_obj = _seed_ui_scenario(test_db)
+    thread = initialize_outreach_thread(test_db, opp.id, contact.id, email_obj.id)
+
+    malicious_subject = '"><svg/onload=alert(1)><img src=x onerror=alert(2)> Telemetry'
+    malicious_body = (
+        "Hi Maya, check this edge payload <img src=x onerror=alert(3)> for telemetry.\n\n"
+        "Testing breakout </textarea><script>alert('xss_body')</script> plus \" autofocus onfocus=\"alert(4).\n\n"
+        'Click <a href="javascript:alert(5)">here</a> regarding telemetry pipeline reliability.'
+    )
+
+    # Create AI-generated v1 + follow-up #1 through full service validation
+    ai_provider = MagicMock()
+    ai_provider.model = "gemini-3.5-flash-lite"
+    ai_provider.generate.return_value = MagicMock(
+        text=json.dumps({"subject": malicious_subject, "body": malicious_body}),
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+    )
+    v1 = generate_and_persist_draft(test_db, thread.id, draft_type="initial", provider=ai_provider)
+
+    # Also test follow-up slot and raw persisted SSTI-like draft row (bypassing placeholder filter)
+    fu_subject = '" autofocus onfocus="alert(99) </textarea> Followup Check'
+    fu_body = (
+        "Hi Maya, follow-up <script>alert('fu1')</script> payload check.\n\n"
+        "Paragraph two tests <svg/onload=alert(88)> and quote breakout '\"'> handling.\n\n"
+        "Closing paragraph verifying structural escaping across follow-up slots."
+    )
+    ai_provider.generate.return_value = MagicMock(
+        text=json.dumps({"subject": fu_subject, "body": fu_body}),
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+    )
+    fu1 = generate_and_persist_draft(
+        test_db, thread.id, draft_type="followup", followup_number=1, provider=ai_provider
+    )
+
+    ssti_draft = Draft(
+        outreach_thread_id=thread.id,
+        version=2,
+        draft_type="initial",
+        followup_number=None,
+        subject='Attr " onmouseover="alert(11) {{1337*7331}}',
+        body="Paragraph one {{1337*7331}} <script>alert(12)</script>.\n\nParagraph two </textarea><img src=x onerror=alert(13)>.\n\nParagraph three safely closes.",
+        llm_provider=None,
+        llm_model=None,
+        generation_prompt=None,
+        is_edited=1,
+    )
+    test_db.add(ssti_draft)
+    test_db.commit()
+
+    def _assert_safe_escaped_payloads(html: str) -> None:
+        # Must never emit unescaped HTML elements or break <textarea>/<script> boundaries
+        for raw_tag in ("<svg", "<img", "<script>alert", "</textarea><script", '<a href="javascript:'):
+            assert raw_tag.lower() not in html.lower()
+        assert "&lt;img src=x onerror=alert(" in html or "&lt;svg/onload=alert(" in html
+        # Jinja2 must NOT evaluate SSTI expressions in draft text (1337 * 7331 = 9801547)
+        assert "9801547" not in html
+        assert "{{1337*7331}}" in html
+
+    # 1. Threads index (threads.html)
+    idx_resp = client.get("/outreach-threads")
+    assert idx_resp.status_code == 200
+    assert "script-src 'self'" in idx_resp.headers["Content-Security-Policy"]
+    assert "<svg" not in idx_resp.text.lower()
+    assert "<img" not in idx_resp.text.lower()
+
+    # 2. Thread workspace (thread_detail.html)
+    ws_resp = client.get(f"/outreach-threads/{thread.id}")
+    assert ws_resp.status_code == 200
+    assert "script-src 'self'" in ws_resp.headers["Content-Security-Policy"]
+    _assert_safe_escaped_payloads(ws_resp.text)
+    assert "&lt;/textarea&gt;&lt;img src=x onerror=alert(13)&gt;" in ws_resp.text
+    assert "&lt;svg/onload=alert(1)&gt;" in ws_resp.text
+    assert "&lt;script&gt;alert(&#39;fu1&#39;)&lt;/script&gt;" in ws_resp.text
+
+    # 3. Draft detail & editor (draft_detail.html) on both v1 and SSTI edited v2
+    detail_v1 = client.get(f"/outreach-threads/{thread.id}/drafts/{v1.id}")
+    assert detail_v1.status_code == 200
+    assert "script-src 'self'" in detail_v1.headers["Content-Security-Policy"]
+    assert '&#34;&gt;&lt;svg/onload=alert(1)&gt;' in detail_v1.text
+    assert "&lt;/textarea&gt;&lt;script&gt;alert(&#39;xss_body&#39;)&lt;/script&gt;" in detail_v1.text
+
+    detail_v2 = client.get(f"/outreach-threads/{thread.id}/drafts/{ssti_draft.id}")
+    assert detail_v2.status_code == 200
+    _assert_safe_escaped_payloads(detail_v2.text)
+
+    # 4. Validation-error form re-render (422) preserves malicious user form inputs safely escaped
+    submitted_bad_subject = '" onmouseover="alert(9) {{1337*7331}}'
+    submitted_bad_body = "Single paragraph without blank lines </textarea><script>alert('rerender')</script>"
+    bad_edit = client.post(
+        f"/outreach-threads/{thread.id}/drafts/{fu1.id}/edit",
+        data={"subject": submitted_bad_subject, "body": submitted_bad_body},
+        follow_redirects=False,
+    )
+    assert bad_edit.status_code == 422
+    assert "</textarea><script>" not in bad_edit.text.lower()
+    assert "&lt;/textarea&gt;&lt;script&gt;alert(&#39;rerender&#39;)&lt;/script&gt;" in bad_edit.text
+    assert 'value="&#34; onmouseover=&#34;alert(9) {{1337*7331}}"' in bad_edit.text
+    assert "9801547" not in bad_edit.text
+
