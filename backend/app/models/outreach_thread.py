@@ -27,6 +27,9 @@ class OutreachThread(Base):
     contact = relationship("Contact", back_populates="threads")
     selected_email_address = relationship("EmailAddress", back_populates="threads")
     drafts = relationship("Draft", back_populates="thread", cascade="all, delete-orphan")
+    generation_requests = relationship(
+        "DraftGenerationRequest", back_populates="thread", cascade="all, delete-orphan"
+    )
     approvals = relationship("Approval", back_populates="thread", cascade="all, delete-orphan")
     send_attempts = relationship("SendAttempt", back_populates="thread", cascade="all, delete-orphan")
     events = relationship("OutreachEvent", back_populates="thread", cascade="all, delete-orphan")
