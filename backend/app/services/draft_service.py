@@ -5,6 +5,7 @@ defensive output parsing/validation, outreach thread initialization with recipie
 eligibility gating, atomic draft versioning, draft retrieval, and audit logging.
 """
 
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -38,8 +39,11 @@ from app.providers.llm_interface import DraftResult, LLMGenerationError, LLMProv
 from app.services.audit_service import write_audit_log
 from app.services.verification_service import (
     KeyedMutexRegistry,
+    evaluate_address_usability,
     get_latest_verification,
+    get_latest_verifications_by_email_ids,
     is_address_usable,
+    pick_latest_verification,
 )
 
 logger = logging.getLogger(__name__)
@@ -1056,31 +1060,34 @@ def _record_generation_failure_audit(
     error_type: str,
 ) -> None:
     """Persist a strictly redacted failure audit event without creating any Draft."""
-    try:
-        if not db.in_transaction():
-            db.execute(text("BEGIN IMMEDIATE"))
-        write_audit_log(
-            db,
-            event_type="draft_generation_failed",
-            description=(
-                f"Failed to generate {draft_type} draft for outreach thread #{thread_id} "
-                f"({error_type})"
-            ),
-            entity_type="outreach_thread",
-            entity_id=thread_id,
-            metadata={
-                "thread_id": thread_id,
-                "draft_type": draft_type,
-                "followup_number": followup_number,
-                "provider": provider,
-                "model": model,
-                "error_type": error_type,
-            },
-        )
-        db.commit()
-    except Exception:
-        db.rollback()
-        logger.warning("Could not persist draft_generation_failed audit event for thread_id=%d", thread_id)
+    with _draft_lock_registry.lock(thread_id):
+        try:
+            if db.in_transaction():
+                db.rollback()
+            if not db.in_transaction():
+                db.execute(text("BEGIN IMMEDIATE"))
+            write_audit_log(
+                db,
+                event_type="draft_generation_failed",
+                description=(
+                    f"Failed to generate {draft_type} draft for outreach thread #{thread_id} "
+                    f"({error_type})"
+                ),
+                entity_type="outreach_thread",
+                entity_id=thread_id,
+                metadata={
+                    "thread_id": thread_id,
+                    "draft_type": draft_type,
+                    "followup_number": followup_number,
+                    "provider": provider,
+                    "model": model,
+                    "error_type": error_type,
+                },
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.warning("Could not persist draft_generation_failed audit event for thread_id=%d", thread_id)
 
 
 def _allocate_and_insert_draft(
@@ -1868,7 +1875,7 @@ def has_draft_generation_lease_schema(db: Session) -> bool:
     bind = db.get_bind()
     if bind is None:
         return False
-    insp = sa_inspect(bind)
+    insp = sa_inspect(db.connection())
     if not (insp.has_table("draft_generation_requests") and insp.has_table("audit_log")):
         return False
     col_names = {col["name"] for col in insp.get_columns("draft_generation_requests")}
@@ -2213,11 +2220,12 @@ def generate_and_persist_draft_with_status(
         raise
 
     # Phase 2: Serialized write transaction for fenced lease check, version allocation, and persistence
-    with _draft_lock_registry.lock(thread_id):
-        if not caller_managed_tx:
+    if not caller_managed_tx:
+        phase2_exc: Exception | None = None
+        lease_lost = False
+        with _draft_lock_registry.lock(thread_id):
             if db.in_transaction():
                 db.rollback()
-            lease_lost = False
             try:
                 if not db.in_transaction():
                     db.execute(text("BEGIN IMMEDIATE"))
@@ -2279,30 +2287,36 @@ def generate_and_persist_draft_with_status(
                 return draft, True
             except Exception as exc:
                 db.rollback()
-                if track_request and not lease_lost:
-                    _mark_generation_request_failed_with_audit(
-                        db,
-                        gen_req_id=gen_req_id,
-                        expected_lease_token=claim_lease_token,
-                        thread_id=thread_id,
-                        draft_type=norm_type,
-                        followup_number=norm_followup,
-                        provider=resolved_provider,
-                        model=resolved_model,
-                        exc=exc,
-                    )
-                elif not track_request and isinstance(exc, OutreachEligibilityError):
-                    _record_generation_failure_audit(
-                        db,
-                        thread_id=thread_id,
-                        draft_type=norm_type,
-                        followup_number=norm_followup,
-                        provider=resolved_provider,
-                        model=resolved_model,
-                        error_type=type(exc).__name__,
-                    )
-                raise
+                phase2_exc = exc
 
+        # Record failure/audit state OUTSIDE _draft_lock_registry.lock(thread_id) to avoid self-deadlock
+        # and handle all Phase 2 failure types consistently with Phase 1.
+        assert phase2_exc is not None
+        if track_request and not lease_lost:
+            _mark_generation_request_failed_with_audit(
+                db,
+                gen_req_id=gen_req_id,
+                expected_lease_token=claim_lease_token,
+                thread_id=thread_id,
+                draft_type=norm_type,
+                followup_number=norm_followup,
+                provider=resolved_provider,
+                model=resolved_model,
+                exc=phase2_exc,
+            )
+        elif not track_request and thread_exists:
+            _record_generation_failure_audit(
+                db,
+                thread_id=thread_id,
+                draft_type=norm_type,
+                followup_number=norm_followup,
+                provider=resolved_provider,
+                model=resolved_model,
+                error_type=type(phase2_exc).__name__,
+            )
+        raise phase2_exc
+
+    with _draft_lock_registry.lock(thread_id):
         with _caller_nested_savepoint(db):
             return (
                 _allocate_and_insert_draft(
@@ -2619,15 +2633,83 @@ class CandidateOpportunityOutreach:
     suppression_reason: str | None
 
 
-def get_thread_eligibility_summary(db: Session, thread: OutreachThread) -> ThreadEligibilitySummary:
-    """Assess thread drafting eligibility, verification status, and clear block reason."""
-    latest_verif = get_latest_verification(db, thread.selected_email_address_id)
+def _is_attr_loaded(obj: Any, attr_name: str) -> bool:
+    """Return True if an ORM relationship attribute is already populated in memory."""
+    return attr_name not in sa_inspect(obj).unloaded
+
+
+def _check_loaded_recipient_eligibility(
+    *,
+    opportunity_id: int,
+    contact_id: int,
+    selected_email_address_id: int,
+    opp: Opportunity | None,
+    contact: Contact | None,
+    email_obj: EmailAddress | None,
+    latest_verif: EmailVerification | None,
+    now: datetime,
+) -> tuple[bool, str]:
+    """Validate recipient existence, ownership, suppression, and usability from loaded models."""
+    if opp is None:
+        raise ValueError(f"Opportunity {opportunity_id} not found.")
+    if contact is None:
+        raise ValueError(f"Contact {contact_id} not found.")
+    if email_obj is None:
+        raise ValueError(f"EmailAddress {selected_email_address_id} not found.")
+
+    if email_obj.contact_id != contact.id:
+        raise OutreachEligibilityError(
+            f"Selected email address {selected_email_address_id} does not belong to contact {contact_id}."
+        )
+    if contact.suppressed:
+        raise OutreachEligibilityError(f"Contact {contact_id} is suppressed from outreach.")
+    if opp.company is not None and opp.company.suppressed:
+        raise OutreachEligibilityError(
+            f"Opportunity organization (Company {opp.company.id}) is suppressed from outreach."
+        )
+    if contact.company is not None and contact.company.suppressed:
+        raise OutreachEligibilityError(
+            f"Contact organization (Company {contact.company.id}) is suppressed from outreach."
+        )
+    if email_obj.suppressed:
+        raise OutreachEligibilityError(
+            f"Selected email address {selected_email_address_id} is suppressed from outreach."
+        )
+
+    usable, reason = evaluate_address_usability(email_obj, latest_verif, now=now)
+    if not usable:
+        raise OutreachEligibilityError(f"Selected email address is not eligible for outreach: {reason}")
+    return usable, reason
+
+
+def _summarize_thread_eligibility_from_loaded(
+    thread: OutreachThread,
+    *,
+    opp: Opportunity | None,
+    contact: Contact | None,
+    email_obj: EmailAddress | None,
+    latest_verif: EmailVerification | None,
+    now: datetime,
+) -> ThreadEligibilitySummary:
+    """Evaluate ThreadEligibilitySummary using already-loaded entities without extra DB queries."""
     verification_status = latest_verif.status if latest_verif else None
-    is_usable, _ = is_address_usable(db, thread.selected_email_address_id)
+    is_usable, _ = evaluate_address_usability(email_obj, latest_verif, now=now)
 
     try:
-        # Validate thread status & recipient rules (use 'followup' first so 'sent' threads still report recipient health)
-        _validate_thread_for_drafting(db, thread, draft_type="followup")
+        if thread.status in INELIGIBLE_THREAD_STATUSES:
+            raise OutreachEligibilityError(
+                f"Outreach thread {thread.id} is not eligible for drafting (status: {thread.status})."
+            )
+        _check_loaded_recipient_eligibility(
+            opportunity_id=thread.opportunity_id,
+            contact_id=thread.contact_id,
+            selected_email_address_id=thread.selected_email_address_id,
+            opp=opp,
+            contact=contact,
+            email_obj=email_obj,
+            latest_verif=latest_verif,
+            now=now,
+        )
     except OutreachEligibilityError as exc:
         return ThreadEligibilitySummary(
             recipient_eligible=False,
@@ -2654,6 +2736,132 @@ def get_thread_eligibility_summary(db: Session, thread: OutreachThread) -> Threa
     )
 
 
+def get_thread_eligibility_summaries(
+    db: Session,
+    threads: Sequence[OutreachThread],
+) -> dict[int, ThreadEligibilitySummary]:
+    """Batch-assess thread eligibility for many threads without N+1 verification or entity queries.
+
+    Uses eager-loaded relationships when present (`list_outreach_threads`, `get_outreach_thread`)
+    and falls back to bounded `IN` batch queries for any unloaded entities/verifications.
+    """
+    if not threads:
+        return {}
+
+    missing_opp_ids: list[int] = []
+    missing_contact_ids: list[int] = []
+    missing_email_ids: list[int] = []
+    missing_verif_email_ids: list[int] = []
+
+    preloaded_opps: dict[int, Opportunity] = {}
+    preloaded_contacts: dict[int, Contact] = {}
+    preloaded_emails: dict[int, EmailAddress] = {}
+    preloaded_verifs: dict[int, EmailVerification | None] = {}
+
+    for thread in threads:
+        if _is_attr_loaded(thread, "opportunity"):
+            opp = thread.opportunity
+            if opp is None:
+                missing_opp_ids.append(thread.opportunity_id)
+            elif opp.company_id is not None and not _is_attr_loaded(opp, "company"):
+                missing_opp_ids.append(opp.id)
+            else:
+                preloaded_opps[opp.id] = opp
+        else:
+            missing_opp_ids.append(thread.opportunity_id)
+
+        if _is_attr_loaded(thread, "contact"):
+            contact = thread.contact
+            if contact is None:
+                missing_contact_ids.append(thread.contact_id)
+            elif contact.company_id is not None and not _is_attr_loaded(contact, "company"):
+                missing_contact_ids.append(contact.id)
+            else:
+                preloaded_contacts[contact.id] = contact
+        else:
+            missing_contact_ids.append(thread.contact_id)
+
+        if _is_attr_loaded(thread, "selected_email_address"):
+            email_obj = thread.selected_email_address
+            if email_obj is None:
+                missing_email_ids.append(thread.selected_email_address_id)
+                missing_verif_email_ids.append(thread.selected_email_address_id)
+            else:
+                preloaded_emails[email_obj.id] = email_obj
+                if _is_attr_loaded(email_obj, "verifications"):
+                    preloaded_verifs[email_obj.id] = pick_latest_verification(email_obj.verifications)
+                else:
+                    missing_verif_email_ids.append(email_obj.id)
+        else:
+            missing_email_ids.append(thread.selected_email_address_id)
+            missing_verif_email_ids.append(thread.selected_email_address_id)
+
+    chunk_size = 500
+    unique_opp_ids = list(dict.fromkeys(oid for oid in missing_opp_ids if oid not in preloaded_opps))
+    for idx in range(0, len(unique_opp_ids), chunk_size):
+        chunk = unique_opp_ids[idx : idx + chunk_size]
+        rows = (
+            db.execute(
+                select(Opportunity)
+                .options(selectinload(Opportunity.company))
+                .where(Opportunity.id.in_(chunk))
+            )
+            .scalars()
+            .all()
+        )
+        for opp_row in rows:
+            preloaded_opps[opp_row.id] = opp_row
+
+    unique_contact_ids = list(
+        dict.fromkeys(cid for cid in missing_contact_ids if cid not in preloaded_contacts)
+    )
+    for idx in range(0, len(unique_contact_ids), chunk_size):
+        chunk = unique_contact_ids[idx : idx + chunk_size]
+        rows = (
+            db.execute(
+                select(Contact)
+                .options(selectinload(Contact.company))
+                .where(Contact.id.in_(chunk))
+            )
+            .scalars()
+            .all()
+        )
+        for contact_row in rows:
+            preloaded_contacts[contact_row.id] = contact_row
+
+    unique_email_ids = list(
+        dict.fromkeys(eid for eid in missing_email_ids if eid not in preloaded_emails)
+    )
+    for idx in range(0, len(unique_email_ids), chunk_size):
+        chunk = unique_email_ids[idx : idx + chunk_size]
+        rows = db.execute(select(EmailAddress).where(EmailAddress.id.in_(chunk))).scalars().all()
+        for em_row in rows:
+            preloaded_emails[em_row.id] = em_row
+
+    if missing_verif_email_ids:
+        fetched_verifs = get_latest_verifications_by_email_ids(db, missing_verif_email_ids)
+        for eid in missing_verif_email_ids:
+            preloaded_verifs[eid] = fetched_verifs.get(eid)
+
+    now = _utc_now_naive()
+    summaries: dict[int, ThreadEligibilitySummary] = {}
+    for thread in threads:
+        summaries[thread.id] = _summarize_thread_eligibility_from_loaded(
+            thread,
+            opp=preloaded_opps.get(thread.opportunity_id),
+            contact=preloaded_contacts.get(thread.contact_id),
+            email_obj=preloaded_emails.get(thread.selected_email_address_id),
+            latest_verif=preloaded_verifs.get(thread.selected_email_address_id),
+            now=now,
+        )
+    return summaries
+
+
+def get_thread_eligibility_summary(db: Session, thread: OutreachThread) -> ThreadEligibilitySummary:
+    """Assess thread drafting eligibility, verification status, and clear block reason."""
+    return get_thread_eligibility_summaries(db, [thread])[thread.id]
+
+
 def assess_email_eligibility(
     db: Session,
     *,
@@ -2662,8 +2870,11 @@ def assess_email_eligibility(
     email_obj: EmailAddress,
 ) -> EmailEligibilityOption:
     """Evaluate multi-level suppression and Reoon verification eligibility for an email option."""
-    latest_verif = get_latest_verification(db, email_obj.id)
-    usable, unusable_reason = is_address_usable(db, email_obj.id)
+    if _is_attr_loaded(email_obj, "verifications"):
+        latest_verif = pick_latest_verification(email_obj.verifications)
+    else:
+        latest_verif = get_latest_verification(db, email_obj.id)
+    usable, unusable_reason = evaluate_address_usability(email_obj, latest_verif)
 
     block_reason: str | None = None
     if contact.suppressed:
