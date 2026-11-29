@@ -352,3 +352,277 @@ footer {
   border-top: 1px solid var(--border-color);
   background-color: var(--bg-surface);
 }
+
+/* Stage 4 Outreach & Draft Workspace Utilities (CSP-Safe External Classes) */
+.text-muted-sm {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.text-muted-xs {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.link-primary-strong {
+  color: var(--primary);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.link-primary-strong:hover {
+  text-decoration: underline;
+}
+
+.section-divider {
+  margin-top: 1.25rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--border-color);
+}
+
+.outreach-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.workspace-split {
+  display: grid;
+  grid-template-columns: minmax(280px, 1fr) minmax(360px, 1.5fr);
+  gap: 1.5rem;
+  align-items: start;
+}
+
+@media (max-width: 900px) {
+  .workspace-split {
+    grid-template-columns: 1fr;
+  }
+}
+
+.meta-label {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  margin-bottom: 0.2rem;
+}
+
+.meta-value {
+  font-size: 0.92rem;
+  font-weight: 500;
+  word-break: break-word;
+}
+
+.context-card {
+  background-color: #f8fafc;
+  border: 1px solid var(--border-color);
+  border-radius: 0.375rem;
+  padding: 1rem;
+  margin-bottom: 1rem;
+}
+
+.context-card h3 {
+  font-size: 0.9rem;
+  font-weight: 600;
+  margin-bottom: 0.6rem;
+  color: var(--text-main);
+}
+
+.prewrap-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.9rem;
+}
+
+.draft-preview-box {
+  background-color: #f8fafc;
+  border: 1px solid var(--border-color);
+  border-radius: 0.375rem;
+  padding: 1.25rem;
+  margin-bottom: 1rem;
+}
+
+.draft-subject-line {
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: var(--text-main);
+  padding-bottom: 0.75rem;
+  margin-bottom: 0.85rem;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.draft-body-preview {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.95rem;
+  line-height: 1.65;
+}
+
+.draft-prompt-box {
+  background-color: #f1f5f9;
+  border: 1px solid var(--border-color);
+  border-radius: 0.375rem;
+  padding: 0.85rem;
+  margin-top: 0.75rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.draft-textarea {
+  min-height: 220px;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.instructions-textarea {
+  min-height: 88px;
+  resize: vertical;
+}
+
+.inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+}
+
+.editor-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: 0.5rem;
+  margin-bottom: 1rem;
+  font-size: 0.82rem;
+}
+
+.metric-chip {
+  padding: 0.2rem 0.6rem;
+  border-radius: 9999px;
+  background-color: var(--badge-bg);
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.metric-ok {
+  background-color: var(--success-bg);
+  color: var(--success);
+}
+
+.metric-warn {
+  background-color: var(--warning-bg);
+  color: var(--warning);
+}
+
+.is-hidden {
+  display: none;
+}
+
+.loading-indicator {
+  display: none;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+  padding: 0.6rem 0.9rem;
+  border-radius: 0.375rem;
+  background-color: #e0f2fe;
+  border: 1px solid #bae6fd;
+  color: #0369a1;
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.loading-indicator.is-visible {
+  display: flex;
+}
+
+.is-submitting .btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.alert-info {
+  background-color: #e0f2fe;
+  border: 1px solid #bae6fd;
+  color: #075985;
+}
+
+.row-active-version td {
+  background-color: #eff6ff;
+}
+
+.recipient-lock-box {
+  background-color: #f8fafc;
+  border: 1px solid var(--border-color);
+  border-radius: 0.375rem;
+  padding: 0.9rem 1rem;
+  margin-bottom: 1rem;
+}
+
+.followup-section-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1rem;
+}
+
+.stat-value-sm {
+  font-size: 1.25rem;
+  margin-top: 0.5rem;
+}
+
+.nav-link-muted {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+/* Semantically Distinguishable Thread Status Badges */
+.badge-status-draft {
+  background-color: #f1f5f9;
+  color: #475569;
+}
+
+.badge-status-approved {
+  background-color: #e0f2fe;
+  color: #0369a1;
+}
+
+.badge-status-sending {
+  background-color: #fef3c7;
+  color: #b45309;
+}
+
+.badge-status-sent {
+  background-color: #e0e7ff;
+  color: #3730a3;
+}
+
+.badge-status-replied {
+  background-color: #dcfce7;
+  color: #15803d;
+}
+
+.badge-status-bounced {
+  background-color: #ffedd5;
+  color: #c2410c;
+}
+
+.badge-status-suppressed {
+  background-color: #fee2e2;
+  color: #b91c1c;
+}
+
+.badge-status-closed {
+  background-color: #e2e8f0;
+  color: #334155;
+}
