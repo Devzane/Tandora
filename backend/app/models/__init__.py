@@ -13,6 +13,7 @@ from app.models.linkedin_post import LinkedInPost
 from app.models.opportunity_contact import OpportunityContact
 from app.models.outreach_thread import OutreachThread
 from app.models.draft import Draft
+from app.models.draft_generation_request import DraftGenerationRequest
 from app.models.approval import Approval
 from app.models.send_attempt import SendAttempt
 from app.models.outreach_event import OutreachEvent
@@ -37,6 +38,7 @@ __all__ = [
     "OpportunityContact",
     "OutreachThread",
     "Draft",
+    "DraftGenerationRequest",
     "Approval",
     "SendAttempt",
     "OutreachEvent",
