@@ -1,0 +1,386 @@
+{% extends "base.html" %}
+
+{% block title %}Outreach Thread #{{ thread.id }} — Tandora{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Outreach Thread #{{ thread.id }}</h1>
+    <p class="text-muted-sm">
+      Opportunity:
+      <a href="/opportunities/{{ thread.opportunity.id }}" class="link-primary-strong">{{ thread.opportunity.title }}</a>
+      &bull; Contact:
+      <a href="/contacts/{{ thread.contact.id }}" class="link-primary-strong">{{ thread.contact.full_name }}</a>
+      &bull; Status: <span class="badge badge-info">{{ thread.status }}</span>
+    </p>
+  </div>
+  <div class="actions">
+    <a href="/outreach-threads" class="btn btn-secondary">&larr; All Threads</a>
+    <a href="/opportunities/{{ thread.opportunity.id }}" class="btn btn-secondary">Opportunity</a>
+    <a href="/contacts/{{ thread.contact.id }}" class="btn btn-secondary">Contact</a>
+  </div>
+</div>
+
+{% if notice %}
+<div class="alert alert-{{ notice[0] }}" role="status">
+  {{ notice[1] }}
+</div>
+{% endif %}
+
+{% if error_message %}
+<div class="alert alert-danger" role="alert">
+  <strong>Generation / Eligibility Error:</strong> {{ error_message }}
+</div>
+{% endif %}
+
+<!-- Locked Recipient Guard -->
+<div class="recipient-lock-box">
+  <div class="outreach-grid">
+    <div>
+      <div class="meta-label">Locked Recipient Email (Immutable)</div>
+      <div class="meta-value">
+        <code>{{ thread.selected_email_address.address if thread.selected_email_address else '-' }}</code>
+        {% if eligibility.verification_status %}
+          <span class="badge {% if eligibility.is_verification_usable %}badge-success{% else %}badge-danger{% endif %}">
+            {{ eligibility.verification_status }}
+          </span>
+        {% else %}
+          <span class="badge badge-danger">UNVERIFIED</span>
+        {% endif %}
+      </div>
+    </div>
+    <div>
+      <div class="meta-label">Eligibility Gate</div>
+      <div class="meta-value">
+        {% if eligibility.recipient_eligible %}
+          <span class="badge badge-success">ELIGIBLE FOR DRAFTING</span>
+        {% else %}
+          <span class="badge badge-danger">BLOCKED</span>
+        {% endif %}
+      </div>
+    </div>
+    <div>
+      <div class="meta-label">Default LLM Provider</div>
+      <div class="meta-value"><span class="badge badge-neutral">{{ configured_provider }}</span></div>
+    </div>
+  </div>
+  {% if eligibility.reason %}
+    <div class="alert {% if not eligibility.recipient_eligible %}alert-danger{% else %}alert-warning{% endif %}" role="alert">
+      {{ eligibility.reason }}
+    </div>
+  {% endif %}
+</div>
+
+<div class="workspace-split">
+  <!-- Left Column: Source Context Review Panel & Draft Generator -->
+  <div>
+    <div class="panel">
+      <div class="panel-header">
+        <span>Assembled Prompt Context (Review Only)</span>
+        {% if context_data.has_sufficient_context %}
+          <span class="badge badge-success">RICH CONTEXT</span>
+        {% else %}
+          <span class="badge badge-warning">SPARSE CONTEXT</span>
+        {% endif %}
+      </div>
+      <p class="text-muted-sm">
+        Recipient email addresses and secrets are excluded from LLM prompts. Verify any claims in generated drafts against these captured facts.
+      </p>
+
+      {% if not context_data.has_sufficient_context %}
+      <div class="alert alert-warning">
+        Context is minimal: AI drafts follow the exploratory fallback rules without fabricating company or background details.
+      </div>
+      {% endif %}
+
+      <div class="context-card">
+        <h3>Company</h3>
+        {% if context_data.company %}
+          <div class="meta-value">{{ context_data.company.name }}</div>
+          {% if context_data.company.industry %}
+            <div class="text-muted-sm">Industry: {{ context_data.company.industry }}</div>
+          {% endif %}
+          {% if context_data.company.website %}
+            {% set safe_site = context_data.company.website | safe_http_url %}
+            <div class="text-muted-sm">
+              Website:
+              {% if safe_site %}
+                <a href="{{ safe_site }}" target="_blank" rel="noreferrer">{{ safe_site }} &nearr;</a>
+              {% else %}
+                {{ context_data.company.website }}
+              {% endif %}
+            </div>
+          {% endif %}
+          {% if context_data.company.description %}
+            <div class="prewrap-text section-divider">{{ context_data.company.description }}</div>
+          {% endif %}
+        {% else %}
+          <p class="text-muted-sm">No company details supplied.</p>
+        {% endif %}
+      </div>
+
+      <div class="context-card">
+        <h3>Opportunity</h3>
+        <div class="meta-value">{{ context_data.opportunity.title }}</div>
+        <div class="text-muted-sm">Type: {{ context_data.opportunity.type }}</div>
+        {% if context_data.opportunity.source_url %}
+          {% set safe_src = context_data.opportunity.source_url | safe_http_url %}
+          <div class="text-muted-sm">
+            Source:
+            {% if safe_src %}
+              <a href="{{ safe_src }}" target="_blank" rel="noreferrer">{{ safe_src }} &nearr;</a>
+            {% else %}
+              {{ context_data.opportunity.source_url }}
+            {% endif %}
+          </div>
+        {% endif %}
+        {% if context_data.opportunity.description %}
+          <div class="prewrap-text section-divider">{{ context_data.opportunity.description }}</div>
+        {% endif %}
+      </div>
+
+      <div class="context-card">
+        <h3>Contact Profile</h3>
+        <div class="meta-value">{{ context_data.contact.full_name }}</div>
+        {% if context_data.contact.headline %}
+          <div class="text-muted-sm">{{ context_data.contact.headline }}</div>
+        {% endif %}
+        {% if context_data.contact.roles %}
+          <div class="inline-actions section-divider">
+            {% for role in context_data.contact.roles %}
+              <span class="badge badge-neutral">{{ role }}</span>
+            {% endfor %}
+          </div>
+        {% endif %}
+        {% if context_data.contact.notes %}
+          <div class="prewrap-text section-divider">{{ context_data.contact.notes }}</div>
+        {% endif %}
+      </div>
+
+      <div class="context-card">
+        <h3>LinkedIn Evidence</h3>
+        {% if context_data.linkedin_posts %}
+          {% for post in context_data.linkedin_posts %}
+          <div class="{% if not loop.first %}section-divider{% endif %}">
+            {% if post.author_headline %}
+              <div class="text-muted-xs">Author: {{ post.author_headline }}</div>
+            {% endif %}
+            {% if post.post_url %}
+              {% set safe_post = post.post_url | safe_http_url %}
+              <div class="text-muted-xs">
+                {% if safe_post %}
+                  <a href="{{ safe_post }}" target="_blank" rel="noreferrer">{{ safe_post }} &nearr;</a>
+                {% else %}
+                  {{ post.post_url }}
+                {% endif %}
+              </div>
+            {% endif %}
+            <div class="prewrap-text">{{ post.post_text }}</div>
+          </div>
+          {% endfor %}
+        {% else %}
+          <p class="text-muted-sm">No LinkedIn post evidence attached.</p>
+        {% endif %}
+      </div>
+    </div>
+
+    <!-- AI Draft Generation Form -->
+    <div class="panel">
+      <div class="panel-header">Generate AI Outreach Draft</div>
+      <form action="/outreach-threads/{{ thread.id }}/drafts/generate" method="POST" data-outreach-form="true">
+        <input type="hidden" name="idempotency_key" value="{{ generation_idempotency_key }}">
+        <div class="form-row">
+          <div class="form-group">
+            <label for="draft-type-select">Draft Sequence *</label>
+            <select id="draft-type-select" name="draft_type" class="form-control" data-draft-type-select="true" {% if not eligibility.recipient_eligible %}disabled{% endif %}>
+              <option value="initial" {% if form_draft_type == 'initial' %}selected{% endif %} {% if not eligibility.can_generate_initial %}disabled{% endif %}>Initial Draft</option>
+              <option value="followup" {% if form_draft_type == 'followup' %}selected{% endif %}>Follow-up Draft</option>
+            </select>
+          </div>
+          <div class="form-group {% if form_draft_type != 'followup' %}is-hidden{% endif %}" data-followup-group="true">
+            <label for="followup-number-select">Follow-up Number</label>
+            <select id="followup-number-select" name="followup_number" class="form-control" data-followup-select="true" {% if form_draft_type != 'followup' or not eligibility.recipient_eligible %}disabled{% endif %}>
+              <option value="" {% if not form_followup_number %}selected{% endif %}>Select follow-up (1-3)</option>
+              <option value="1" {% if form_followup_number == '1' %}selected{% endif %}>Follow-up #1</option>
+              <option value="2" {% if form_followup_number == '2' %}selected{% endif %}>Follow-up #2</option>
+              <option value="3" {% if form_followup_number == '3' %}selected{% endif %}>Follow-up #3</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="provider-select">LLM Provider</label>
+          <select id="provider-select" name="provider" class="form-control" {% if not eligibility.recipient_eligible %}disabled{% endif %}>
+            <option value="" {% if not form_provider %}selected{% endif %}>Configured Default ({{ configured_provider }})</option>
+            <option value="gemini" {% if form_provider == 'gemini' %}selected{% endif %}>Gemini API</option>
+            <option value="ollama" {% if form_provider == 'ollama' %}selected{% endif %}>Local Ollama</option>
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label for="custom-instructions">Custom Emphasis / Tone Instructions (Optional)</label>
+          <textarea
+            id="custom-instructions"
+            name="custom_instructions"
+            class="form-control instructions-textarea"
+            maxlength="2000"
+            placeholder="Optional tone or emphasis guidance (treated as untrusted preferences; anti-hallucination rules always apply)."
+            {% if not eligibility.recipient_eligible %}disabled{% endif %}
+          >{{ form_custom_instructions }}</textarea>
+        </div>
+
+        <button
+          type="submit"
+          class="btn btn-primary"
+          data-loading-label="Generating AI Draft..."
+          {% if not eligibility.recipient_eligible %}disabled{% endif %}
+        >
+          Generate AI Draft
+        </button>
+
+        <div class="loading-indicator" data-loading-indicator="true" aria-live="polite">
+          Generating personalized 3-paragraph draft via LLM provider. Existing versions remain untouched...
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Right Column: Latest Previews & Isolated Version Histories -->
+  <div>
+    <!-- Initial Draft Section -->
+    <div class="panel">
+      <div class="panel-header">
+        <span>Initial Outreach Drafts</span>
+        {% if latest_initial %}
+          <span class="badge badge-success">Latest: v{{ latest_initial.version }}</span>
+        {% else %}
+          <span class="badge badge-neutral">No Initial Drafts</span>
+        {% endif %}
+      </div>
+
+      {% if latest_initial %}
+      <div class="draft-preview-box">
+        <div class="inline-actions">
+          <span class="badge badge-info">v{{ latest_initial.version }}</span>
+          {% if latest_initial.is_edited %}
+            <span class="badge badge-warning">MANUALLY EDITED</span>
+          {% else %}
+            <span class="badge badge-neutral">{{ latest_initial.llm_provider or 'ai' }} / {{ latest_initial.llm_model or '-' }}</span>
+          {% endif %}
+          <span class="text-muted-xs">{{ latest_initial.created_at.strftime('%Y-%m-%d %H:%M UTC') }}</span>
+        </div>
+        <div class="draft-subject-line">Subject: {{ latest_initial.subject }}</div>
+        <div class="draft-body-preview">{{ latest_initial.body }}</div>
+        <div class="inline-actions section-divider">
+          <a href="/outreach-threads/{{ thread.id }}/drafts/{{ latest_initial.id }}" class="btn btn-primary btn-sm">Inspect &amp; Edit v{{ latest_initial.version }}</a>
+        </div>
+      </div>
+
+      <h3>Initial Version History ({{ initial_versions | length }})</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Version</th>
+            <th>Authorship / Model</th>
+            <th>Subject</th>
+            <th>Created</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for d in initial_versions | reverse %}
+          <tr {% if d.id == latest_initial.id %}class="row-active-version"{% endif %}>
+            <td><code>v{{ d.version }}</code></td>
+            <td>
+              {% if d.is_edited %}
+                <span class="badge badge-warning">Manually Edited</span>
+              {% else %}
+                <span class="badge badge-info">{{ d.llm_provider or 'ai' }}</span>
+                <div class="text-muted-xs">{{ d.llm_model or '' }}</div>
+              {% endif %}
+            </td>
+            <td>{{ d.subject }}</td>
+            <td class="text-muted-xs">{{ d.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+            <td><a href="/outreach-threads/{{ thread.id }}/drafts/{{ d.id }}" class="btn btn-secondary btn-sm">View / Edit</a></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <p class="text-muted-sm">No initial draft versions have been generated yet.</p>
+      {% endif %}
+    </div>
+
+    <!-- Follow-up Sequences (#1, #2, #3 kept strictly separate) -->
+    <div class="panel">
+      <div class="panel-header">Follow-up Draft Sequences (#1 &ndash; #3)</div>
+      <div class="followup-section-grid">
+        {% set followup_slots = [
+          (1, latest_followup_1, followup_1_versions),
+          (2, latest_followup_2, followup_2_versions),
+          (3, latest_followup_3, followup_3_versions),
+        ] %}
+        {% for step_num, latest_fu, fu_versions in followup_slots %}
+        <div class="context-card">
+          <div class="panel-header">
+            <span>Follow-up #{{ step_num }}</span>
+            {% if latest_fu %}
+              <span class="badge badge-success">Latest: v{{ latest_fu.version }}</span>
+            {% else %}
+              <span class="badge badge-neutral">Empty</span>
+            {% endif %}
+          </div>
+
+          {% if latest_fu %}
+            <div class="draft-preview-box">
+              <div class="inline-actions">
+                <span class="badge badge-info">v{{ latest_fu.version }}</span>
+                {% if latest_fu.is_edited %}
+                  <span class="badge badge-warning">MANUALLY EDITED</span>
+                {% else %}
+                  <span class="badge badge-neutral">{{ latest_fu.llm_provider or 'ai' }} / {{ latest_fu.llm_model or '-' }}</span>
+                {% endif %}
+              </div>
+              <div class="draft-subject-line">Subject: {{ latest_fu.subject }}</div>
+              <div class="draft-body-preview">{{ latest_fu.body }}</div>
+              <div class="inline-actions section-divider">
+                <a href="/outreach-threads/{{ thread.id }}/drafts/{{ latest_fu.id }}" class="btn btn-primary btn-sm">Inspect &amp; Edit v{{ latest_fu.version }}</a>
+              </div>
+            </div>
+
+            <table>
+              <thead>
+                <tr>
+                  <th>Version</th>
+                  <th>Source</th>
+                  <th>Subject</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for d in fu_versions | reverse %}
+                <tr {% if d.id == latest_fu.id %}class="row-active-version"{% endif %}>
+                  <td><code>v{{ d.version }}</code></td>
+                  <td>
+                    {% if d.is_edited %}
+                      <span class="badge badge-warning">Edited</span>
+                    {% else %}
+                      <span class="badge badge-info">{{ d.llm_provider or 'ai' }}</span>
+                    {% endif %}
+                  </td>
+                  <td>{{ d.subject }}</td>
+                  <td><a href="/outreach-threads/{{ thread.id }}/drafts/{{ d.id }}" class="btn btn-secondary btn-sm">View / Edit</a></td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          {% else %}
+            <p class="text-muted-sm">No Follow-up #{{ step_num }} drafts yet.</p>
+          {% endif %}
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
