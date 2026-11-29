@@ -27,11 +27,13 @@ from app.services.draft_service import (
     InvalidThreadStatusError,
     OutreachEligibilityError,
     ThreadConflictError,
+    ThreadEligibilitySummary,
     assemble_context,
     edit_and_persist_draft,
     generate_and_persist_draft_with_status,
     get_draft,
     get_outreach_thread,
+    get_thread_eligibility_summaries,
     get_thread_eligibility_summary,
     initialize_outreach_thread_with_status,
     list_draft_versions,
@@ -59,9 +61,14 @@ def _pick_latest_drafts(drafts: list[Draft]) -> dict[tuple[str, int | None], Dra
     return latest
 
 
-def _serialize_thread(db: Session, thread: OutreachThread) -> OutreachThreadResponse:
+def _serialize_thread(
+    db: Session,
+    thread: OutreachThread,
+    *,
+    eligibility: ThreadEligibilitySummary | None = None,
+) -> OutreachThreadResponse:
     """Serialize an OutreachThread ORM model into a read-only summary response."""
-    eligibility = get_thread_eligibility_summary(db, thread)
+    resolved_eligibility = eligibility if eligibility is not None else get_thread_eligibility_summary(db, thread)
     latest_map = _pick_latest_drafts(list(thread.drafts or []))
 
     company_name: str | None = None
@@ -88,9 +95,9 @@ def _serialize_thread(db: Session, thread: OutreachThread) -> OutreachThreadResp
         selected_email_address=(
             thread.selected_email_address.address if thread.selected_email_address else None
         ),
-        email_verification_status=eligibility.verification_status,
-        is_recipient_eligible=eligibility.recipient_eligible,
-        eligibility_error=eligibility.reason,
+        email_verification_status=resolved_eligibility.verification_status,
+        is_recipient_eligible=resolved_eligibility.recipient_eligible,
+        eligibility_error=resolved_eligibility.reason,
         latest_initial_draft=_to_draft_response(latest_map.get(("initial", None))),
         latest_followup_1_draft=_to_draft_response(latest_map.get(("followup", 1))),
         latest_followup_2_draft=_to_draft_response(latest_map.get(("followup", 2))),
@@ -181,7 +188,11 @@ def list_threads_endpoint(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=_sanitize_error_detail(str(exc)),
         ) from None
-    serialized = [_serialize_thread(db, item) for item in items]
+    eligibility_map = get_thread_eligibility_summaries(db, items)
+    serialized = [
+        _serialize_thread(db, item, eligibility=eligibility_map.get(item.id))
+        for item in items
+    ]
     pages = ceil(total / size) if size > 0 else 0
     return PaginatedResponse(items=serialized, total=total, page=page, size=size, pages=pages)
 
