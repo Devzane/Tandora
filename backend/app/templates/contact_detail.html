@@ -255,4 +255,105 @@
     </form>
   </div>
 </div>
+
+<!-- Outreach Threads & Thread Initialization (Stage 4 Task 4) -->
+<div class="panel">
+  <div class="panel-header">
+    <span>Outreach Threads</span>
+    <a href="/outreach-threads?contact_id={{ contact.id }}" class="btn btn-secondary btn-sm">Filter All Contact Threads</a>
+  </div>
+
+  {% if outreach_error %}
+  <div class="alert alert-danger" role="alert">
+    <strong>Outreach Initialization Blocked:</strong> {{ outreach_error }}
+  </div>
+  {% endif %}
+
+  {% if outreach_threads %}
+  <table>
+    <thead>
+      <tr>
+        <th>Thread</th>
+        <th>Opportunity</th>
+        <th>Locked Recipient Email</th>
+        <th>Status</th>
+        <th>Drafts</th>
+        <th>Workspace</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in outreach_threads %}
+      {% set latest_map = thread_latest_drafts.get(t.id, {}) %}
+      {% set latest_init = latest_map.get(('initial', None)) %}
+      <tr>
+        <td><code>#{{ t.id }}</code></td>
+        <td>
+          {% if t.opportunity %}
+            <a href="/opportunities/{{ t.opportunity.id }}" class="link-primary-strong">{{ t.opportunity.title }}</a>
+          {% else %}
+            -
+          {% endif %}
+        </td>
+        <td><code>{{ t.selected_email_address.address if t.selected_email_address else '-' }}</code></td>
+        <td><span class="badge badge-info">{{ t.status }}</span></td>
+        <td class="text-muted-sm">
+          {% if latest_init %}
+            Initial v{{ latest_init.version }}
+          {% else %}
+            None
+          {% endif %}
+        </td>
+        <td><a href="/outreach-threads/{{ t.id }}" class="btn btn-primary btn-sm">Open Workspace</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="text-muted-sm">No outreach threads initialized for this contact yet.</p>
+  {% endif %}
+
+  <div class="section-divider">
+    <h3>Start New Outreach Thread</h3>
+    {% if contact.suppressed %}
+      <div class="alert alert-danger" role="alert">Contact is suppressed from outreach. Thread initialization is disabled.</div>
+    {% elif contact.company and contact.company.suppressed %}
+      <div class="alert alert-danger" role="alert">Contact organization ({{ contact.company.name }}) is suppressed from outreach.</div>
+    {% else %}
+      {% set eligible_emails = email_eligibility_options | selectattr("is_eligible") | list %}
+      {% set open_opps = candidate_opportunities | rejectattr("existing_thread") | rejectattr("suppression_reason") | list %}
+      {% if not eligible_emails %}
+        <p class="text-muted-sm">Verify and approve at least one non-suppressed email address above before initializing an outreach thread.</p>
+      {% elif not open_opps %}
+        <p class="text-muted-sm">All available active opportunities already have outreach threads or belong to suppressed organizations.</p>
+      {% else %}
+        <form action="/outreach-threads" method="POST" data-outreach-form="true">
+          <input type="hidden" name="contact_id" value="{{ contact.id }}">
+          <input type="hidden" name="source_page" value="contact">
+          <div class="form-row">
+            <div class="form-group">
+              <label for="contact-opp-select">Opportunity *</label>
+              <select id="contact-opp-select" name="opportunity_id" class="form-control" required>
+                {% for cand in open_opps %}
+                <option value="{{ cand.opportunity.id }}">
+                  {{ cand.opportunity.title }}{% if cand.opportunity.company %} ({{ cand.opportunity.company.name }}){% endif %}
+                </option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="contact-email-select">Eligible Recipient Email *</label>
+              <select id="contact-email-select" name="selected_email_address_id" class="form-control" required>
+                {% for opt in eligible_emails %}
+                <option value="{{ opt.email.id }}">{{ opt.email.address }} ({{ opt.verification.status if opt.verification else 'verified' }})</option>
+                {% endfor %}
+              </select>
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm" data-loading-label="Initializing...">Initialize Outreach Thread</button>
+          <div class="loading-indicator" data-loading-indicator="true" aria-live="polite">Initializing outreach thread...</div>
+        </form>
+      {% endif %}
+    {% endif %}
+  </div>
+</div>
 {% endblock %}
