@@ -442,6 +442,29 @@
   - Commit and push accepted Stage 4 Task 4 changes once reviewed
   - Stage 5: Approval Integrity & Sending Safeguards (awaiting authorization)
 - **Exact Next Action**:
-  - Await user review and approval of Stage 4 Task 4 (including stale generation recovery) before committing/pushing and starting Stage 5.
+  - Stage 4 committed/pushed to `origin/main` (`8fa329d`); subsequent engineering-review remediation implemented and awaiting user review before committing/pushing or starting Stage 5.
 - **Any Unresolved Errors**:
   - None.
+
+---
+
+## Stage 4 — Engineering Review Remediation (Post-Review Hardening)
+
+- **Priority 1 — Startup Recovery Session Leak & Phase 1/2 Failure Auditing**:
+  - Updated `run_startup_stale_generation_recovery()` in `backend/app/main.py` so generator `get_db` overrides receive `throw(exc)` on errors and finish `next(resource)` + `resource.close()`, context-manager overrides execute inside `with resource as db:`, direct `Session` overrides close in `finally:`, and `SessionLocal()` fallback closes cleanly. Updated `has_draft_generation_lease_schema()` in `backend/app/services/draft_service.py` to inspect `sa_inspect(db.connection())` instead of opening an extra pooled connection via `db.get_bind()`.
+  - Resolved a Phase 2 failure-auditing inconsistency and self-deadlock in `generate_and_persist_draft_with_status()` (`backend/app/services/draft_service.py`): Phase 2 failure recording (`_mark_generation_request_failed_with_audit` and `_record_generation_failure_audit`) now runs outside `with _draft_lock_registry.lock(thread_id):`, `_record_generation_failure_audit()` acquires `_draft_lock_registry.lock(thread_id)` consistently, and unkeyed non-tracked (`track_request=False`) Phase 2 exceptions are audited whenever `thread_exists`, matching Phase 1.
+  - Added regression tests `test_startup_recovery_closes_sessions_without_leaks` and `test_phase1_and_phase2_failure_auditing_consistency` in `backend/tests/test_drafts_api.py`.
+- **Priority 2 — Thread Serialization & Panel N+1 Query Elimination**:
+  - Added pure/batch verification helpers (`evaluate_address_usability()`, `pick_latest_verification()`, `get_latest_verifications_by_email_ids()`) in `backend/app/services/verification_service.py`, and batch thread eligibility summarization (`get_thread_eligibility_summaries()`, `_check_loaded_recipient_eligibility()`, `_summarize_thread_eligibility_from_loaded()`) in `backend/app/services/draft_service.py` (exported in `backend/app/services/__init__.py`). Updated `assess_email_eligibility()` to reuse eager-loaded `verifications`, `list_threads_endpoint()` (`backend/app/api/v1/drafts.py`), and `_render_threads_index()` (`backend/app/ui/routes.py`) to batch-compute summaries with constant query counts (`O(1)` scaling with thread count) while preserving existing eligibility rules.
+  - Added query-count and parity regression test `test_thread_list_serialization_avoids_n_plus_1_queries` in `backend/tests/test_drafts_api.py`.
+- **Priority 3 — Terminal Single-Flight Request Retention Investigation (Policy Proposed Only)**:
+  - Audited `draft_generation_requests`: unkeyed terminal rows (`idempotency_key IS NULL`, `single_flight=True`, `status IN ('completed', 'failed')`) cannot be looked up again, are excluded from `uq_draft_gen_req_thread_key` and `uq_draft_gen_inflight_*`, and are not referenced by `drafts` or `audit_log`.
+  - Recommended policy (deletion not yet implemented): prune unkeyed terminal rows after a short forensic grace period (e.g., 7 days) and retain keyed terminal rows longer (e.g., 30–90 days) for idempotency replay and conflict detection, while keeping `drafts` and `audit_log` intact.
+- **Priority 4 — Template Escaping & Concurrency Test Scope**:
+  - Added `test_ui_malicious_draft_content_escaped_across_all_templates` in `backend/tests/test_drafts_ui.py` verifying escaping and CSP headers across `threads.html`, `thread_detail.html`, and `draft_detail.html` (including `{{1337*7331}}` and HTML/script/attribute breakout payloads).
+  - Audited the 6 concurrency tests across `backend/tests/test_draft_persistence.py` and `backend/tests/test_drafts_api.py`, documenting single-process/thread/WAL/lease-fencing guarantees versus non-covered multi-process OS contention, external ASGI concurrency, real network slowness, and genuine `SIGKILL` crash boundaries.
+- **Follow-up Correction — Deterministic Tie-Breaking for Email Verification Lookup (`EmailVerification.id.desc()`)**:
+  - Added `EmailVerification.id.desc()` secondary ordering after `EmailVerification.verified_at.desc()` in both `get_latest_verification()` and `get_latest_verifications_by_email_ids()` in `backend/app/services/verification_service.py`.
+  - Fixed the in-memory tie-breaker in `pick_latest_verification()` from `-(v.id or 0)` (which selected the lowest ID under `max()`) to `v.id or 0` so both database retrieval paths and in-memory selection consistently select the highest-ID `EmailVerification` record when timestamps are equal.
+  - Added `test_latest_verification_tie_breaker_uses_highest_id_across_all_paths` in `backend/tests/test_email_verification.py`.
+  - Verified test results: `backend/tests/test_email_verification.py` (`35 passed`) and complete backend suite `backend/tests` (`275 passed`, `0` failed, `0` skipped).
