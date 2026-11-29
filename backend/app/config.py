@@ -3,10 +3,11 @@
 import re
 import secrets
 from functools import lru_cache
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 CHROME_EXTENSION_ID_PATTERN = re.compile(r"^[a-p]{32}$")
+DRAFT_GENERATION_LEASE_GRACE_SECONDS = 30.0
 
 
 class MissingCredentialError(RuntimeError):
@@ -51,8 +52,46 @@ class Settings(BaseSettings):
     )
     llm_timeout_seconds: float = Field(
         default=60.0,
-        description="HTTP request timeout in seconds for LLM generation calls.",
+        description=(
+            "HTTPX client timeout in seconds applied per socket/transfer phase (connect, read, "
+            "write, pool) for Gemini and Ollama calls; not a strict total wall-clock cap."
+        ),
     )
+    draft_generation_lease_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Lease duration in seconds before an abandoned 'in_progress' draft generation "
+            "request becomes eligible for stale recovery. When unset, defaults to "
+            "llm_timeout_seconds + 30s as an operational safety margin rather than a guaranteed "
+            "maximum execution duration. Explicit values must be strictly greater than "
+            "llm_timeout_seconds."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_generation_timeouts(self) -> "Settings":
+        """Ensure configured draft-generation lease duration stays strictly above LLM phase timeout."""
+        if self.llm_timeout_seconds <= 0:
+            raise ValueError(
+                f"llm_timeout_seconds must be positive (got {self.llm_timeout_seconds})."
+            )
+        if (
+            self.draft_generation_lease_seconds is not None
+            and self.draft_generation_lease_seconds <= self.llm_timeout_seconds
+        ):
+            raise ValueError(
+                f"draft_generation_lease_seconds ({self.draft_generation_lease_seconds}s) must be "
+                f"> llm_timeout_seconds ({self.llm_timeout_seconds}s) to provide a safety margin "
+                "beyond single-phase HTTPX timeouts."
+            )
+        return self
+
+    def effective_draft_generation_lease_seconds(self) -> float:
+        """Return active draft-generation lease safety margin in seconds (> llm_timeout_seconds)."""
+        if self.draft_generation_lease_seconds is not None:
+            return float(self.draft_generation_lease_seconds)
+        return float(self.llm_timeout_seconds) + DRAFT_GENERATION_LEASE_GRACE_SECONDS
 
     # Reoon Email Verification
     reoon_api_key: str | None = None
