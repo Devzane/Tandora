@@ -335,14 +335,113 @@
 
 ---
 
+## Stage 4, Task 4: API and UI Integration
+
+- **Status**: Completed
+- **Implementation Scope**:
+  1. **Service Additions (`backend/app/services/draft_service.py`, `backend/app/services/__init__.py`)**:
+     - Added `initialize_outreach_thread_with_status()` returning `(thread, created)` so the API distinguishes `201 Created` vs `200 OK` idempotent matches while preserving existing `initialize_outreach_thread()` compatibility.
+     - Added `list_outreach_threads()` with optional `opportunity_id`, `contact_id`, and `status` filtering plus eager-loading, and extended `get_outreach_thread()` eager loading.
+     - Added `edit_and_persist_draft()` creating new immutable `Draft` rows (`version = MAX(version) + 1` scoped to `(thread, draft_type, followup_number)`) with `is_edited = 1`, `llm_provider = None`, `llm_model = None`, `generation_prompt = None`, rejecting identical no-op edits (`DraftValidationError`), enforcing `validate_draft()` and recipient/thread eligibility, serializing concurrent edits via `_draft_lock_registry` + `BEGIN IMMEDIATE`, and recording `draft_edited` audit events without content leakage.
+     - Added `get_thread_eligibility_summary()`, `assess_email_eligibility()`, `get_opportunity_outreach_panel_data()`, and `get_contact_outreach_panel_data()` to keep business logic and DB queries decoupled from HTTP/UI routers.
+  2. **Pydantic Schemas (`backend/app/schemas/draft.py`, `backend/app/schemas/__init__.py`)**:
+     - Added `OutreachThreadCreate`, `OutreachThreadResponse`, `DraftGenerateRequest`, `DraftEditRequest`, `DraftResponse` (with `edited: bool`), `CompanyContextSchema`, `OpportunityContextSchema`, `ContactContextSchema`, `LinkedInEvidenceSchema`, and `AssembledContextResponse`.
+  3. **Dedicated REST API Router (`backend/app/api/v1/drafts.py`, `backend/app/api/v1/__init__.py`)**:
+     - Mounted `/api/v1/outreach-threads` (`POST` -> `201`/`200`, `GET` paginated list, `GET /{thread_id}`, `GET /{thread_id}/context`, `POST /{thread_id}/drafts/generate` -> `201`, `GET /{thread_id}/drafts`) and `/api/v1/drafts/{draft_id}` (`GET`, `PUT` -> `201`).
+     - Implemented explicit error mapping (`400`, `404`, `409`, `422`, `502`, sanitized `500`) without exposing API keys, credentials, raw prompts, or sensitive contact details.
+  4. **Jinja2 UI, Entry Points, External JS & CSS (`backend/app/ui/routes.py`, `templates/`, `static/js/outreach.js`, `static/css/style.css`)**:
+     - Added `/outreach-threads` index (`backend/app/templates/threads.html`), `/outreach-threads/{thread_id}` workspace (`backend/app/templates/thread_detail.html`), and `/outreach-threads/{thread_id}/drafts/{draft_id}` detail/edit view (`backend/app/templates/draft_detail.html`).
+     - Integrated outreach navigation (`Outreach` tab in `base.html`), `Outreach Threads` summary card in `dashboard.html`, and entry panels on `opportunity_detail.html` and `contact_detail.html`.
+     - Implemented external CSP-compliant JS (`outreach.js`) for double-submit protection, loading states, follow-up control toggling, and live draft editor character/paragraph/change metrics, plus external CSS classes in `style.css` and `safe_http_url` filtering for URL links.
+  5. **Automated API, UI, Security & Concurrency Tests (`backend/tests/test_drafts_api.py`, `backend/tests/test_drafts_ui.py`)**:
+     - Added 29 tests covering thread init (`201`/`200`), conflicts (`409`), ownership (`400`), multi-level suppression and Reoon policy, `/context` email omission, initial & follow-up generation, Gemini vs Ollama switching, redacted prompt verification, immutable edits (`201`, `is_edited=True`, null LLM fields), no-op `422` rejection, concurrent edits and mixed generate+edit allocation, `sent`-thread rules, UI entry points/workspace/editor workflows, preserved form inputs on error, CSRF/Host/XSS checks, and strict CSP compliance.
+- **Files Created / Modified**:
+  - `backend/app/services/draft_service.py`
+  - `backend/app/services/__init__.py`
+  - `backend/app/schemas/draft.py`
+  - `backend/app/schemas/__init__.py`
+  - `backend/app/api/v1/drafts.py`
+  - `backend/app/api/v1/__init__.py`
+  - `backend/app/ui/routes.py`
+  - `backend/app/static/js/outreach.js`
+  - `backend/app/static/css/style.css`
+  - `backend/app/templates/base.html`
+  - `backend/app/templates/dashboard.html`
+  - `backend/app/templates/opportunity_detail.html`
+  - `backend/app/templates/contact_detail.html`
+  - `backend/app/templates/threads.html`
+  - `backend/app/templates/thread_detail.html`
+  - `backend/app/templates/draft_detail.html`
+  - `backend/tests/test_drafts_api.py`
+  - `backend/tests/test_drafts_ui.py`
+  - `docs/AGENT_PROGRESS.md`
+- **Tests Executed and Results**:
+  - Focused command: `.\.venv\Scripts\pytest -c backend/pyproject.toml backend/tests/test_drafts_api.py backend/tests/test_drafts_ui.py -v` -> 29 passed in 6.25s.
+  - Full suite command: `.\.venv\Scripts\pytest -c backend/pyproject.toml backend/tests -v` -> 258 passed in 20.64s (0 failed, 0 skipped, 0 warnings).
+- **Known Limitations**:
+  - Interactive UI loading spinners and live editor metrics rely on progressive enhancement via `/static/js/outreach.js`; core thread init, draft generation, and draft editing remain fully functional via standard HTML POST without JS.
+  - Stage 5 approval workflows, SHA-256 approval hashes, Zoho SMTP sending, Gmail integration, inbox monitoring, follow-up scheduling, and Google Sheets sync remain out of scope and excluded.
+
+---
+
+## Stage 4, Task 4 Corrections: Idempotency, Status Filtering & Edit Rollback Hardening
+
+- **Status**: Completed
+- **Implementation Scope**:
+  1. **SQLite-Backed Draft Generation Idempotency (`backend/app/models/draft_generation_request.py`, `backend/alembic/versions/b83e1f2c9a04_add_draft_generation_requests_table.py`, `backend/app/services/draft_service.py`)**:
+     - Added `DraftGenerationRequest` model and reversible Alembic migration `b83e1f2c9a04` (partial unique indexes `uq_draft_gen_req_thread_key`, `uq_draft_gen_inflight_initial`, `uq_draft_gen_inflight_followup`).
+     - Added `generate_and_persist_draft_with_status()` with 3-phase lifecycle (`Phase 0` short `BEGIN IMMEDIATE` claiming `status='in_progress'`; `Phase 1` lock-free external LLM call; `Phase 2` serialized `Draft` persistence + atomic `status='completed'`, `draft_id`), binding idempotency keys via SHA-256 `request_fingerprint`.
+     - Prevents concurrent duplicate LLM calls (`HTTP 409 Conflict` via `DraftGenerationInProgressError` / `DraftIdempotencyConflictError`), replays completed idempotent submissions (`HTTP 200 OK` without duplicating versions), transitions failed attempts cleanly to `status='failed'` (`draft_id=None`, sanitized `error_type`/`error_detail`) so retries recover safely, and embeds per-render UUID `idempotency_key` hidden fields in `thread_detail.html` while preserving sequential regeneration on new keys.
+  2. **Canonical Outreach Thread Status Filters (`backend/app/services/draft_service.py`, `backend/app/api/v1/drafts.py`, `backend/app/ui/routes.py`, `backend/app/templates/threads.html`, `backend/app/static/css/style.css`)**:
+     - Added `normalize_thread_status_filter()` (`InvalidThreadStatusError` -> HTTP `422` in both API and UI) and `count_outreach_threads()`.
+     - Updated `/outreach-threads` filter bar with all 7 canonical statuses (`Draft`, `Approved`, `Sent`, `Replied`, `Bounced`, `Suppressed`, `Closed`), fixed `All` count (`all_threads_count`) so it always reflects the unfiltered thread count in the active scope, preserved `opportunity_id` / `contact_id` query parameters across filter switches, and fixed semantic badge class lookup in `threads.html` (`t.id`) with distinct CSS badge classes (`badge-status-*`).
+  3. **Caller-Transaction Savepoint & Edit Fault-Injection Safety (`backend/app/services/draft_service.py`, `backend/tests/test_drafts_api.py`)**:
+     - Added `_caller_nested_savepoint()` to ensure a true SQLite `BEGIN` + `SAVEPOINT` when invoked inside a caller-managed transaction after read-only queries (`test_db.begin()`), fixing an edge case exposed by fault injection where `RELEASE SAVEPOINT` without an active DBAPI transaction could leak flushed rows on caller `commit()`.
+     - Added audit-failure fault-injection tests (`write_audit_log` raising after `db.flush()` in both standalone and caller-managed transactions) verifying full rollback, preserved `v1`, zero partial audit records, and repeated historical edit semantics.
+  4. **Tests Executed and Results**:
+     - Focused command: `.\.venv\Scripts\pytest -c backend/pyproject.toml backend/tests/test_drafts_api.py backend/tests/test_drafts_ui.py backend/tests/test_draft_persistence.py -v` -> `71 passed in 17.24s` (0 failed, 0 skipped, 0 warnings).
+     - Complete regression suite: `.\.venv\Scripts\pytest -c backend/pyproject.toml backend/tests -v` -> `264 passed in 32.98s` (0 failed, 0 skipped, 0 warnings).
+- **Known Limitations**:
+  - In-memory `_draft_lock_registry` coordinates within one Python process; cross-process exclusion relies on SQLite `BEGIN IMMEDIATE` and partial unique indexes. If a worker process is hard-killed (`SIGKILL`) mid-LLM call, stale-lease recovery now resolves abandoned `in_progress` rows automatically on expiry (see Final Reliability Correction below).
+  - `/outreach-threads` UI index displays up to `100` rows without UI page controls (matching `/organizations`, `/opportunities`, and `/contacts`), while `GET /api/v1/outreach-threads` supports full `page`/`size` pagination.
+
+---
+
+## Stage 4, Task 4 Final Reliability Correction: Stale Generation Recovery & Lease Fencing
+
+- **Status**: Completed
+- **Implementation Scope**:
+  1. **Lease Tracking Schema & Reversible Migration (`backend/app/models/draft_generation_request.py`, `backend/alembic/versions/c41d9e7a2b18_add_draft_generation_lease_columns.py`)**:
+     - Added nullable `started_at`, `lease_expires_at`, and `lease_token` columns to `DraftGenerationRequest` plus partial index `ix_draft_gen_req_inflight_lease` (`WHERE status = 'in_progress'`) via reversible Alembic migration `c41d9e7a2b18` (`down_revision = 'b83e1f2c9a04'`).
+     - Standardized UTC-naive timestamp comparisons matching SQLite `DateTime` storage, with legacy fallback for rows lacking `lease_expires_at`.
+  2. **Configurable Timeout-Compatible Lease (`backend/app/config.py`, `backend/.env.example`)**:
+     - Added `Settings.draft_generation_lease_seconds` (`DRAFT_GENERATION_LEASE_SECONDS`), defaulting when `None` to `llm_timeout_seconds + 30.0` (`90.0s` at default `60.0s` LLM timeout) as an operational **safety margin** rather than a guaranteed maximum total execution duration.
+     - Enforced via `@model_validator` that `llm_timeout_seconds > 0` and any explicit `draft_generation_lease_seconds > llm_timeout_seconds` (rejecting both `<=` values so explicit leases always include safety headroom beyond single-phase HTTPX timeouts).
+     - Reviewed `GeminiProvider` and `OllamaProvider` (`httpx.Client(timeout=self.timeout)`): HTTPX scalar timeouts constrain individual socket/transfer phases (`connect`/`read`/`write`/`pool`), not total request wall-clock time.
+  3. **Atomic Startup & Claim-Time Recovery, Safe Synchronous Renewal & Lease-Token Fencing (`backend/app/services/draft_service.py`, `backend/app/services/__init__.py`, `backend/app/main.py`)**:
+     - Implemented `has_draft_generation_lease_schema()`, `recover_stale_generation_requests()`, and `recover_stale_generation_requests_if_ready()`, wired into FastAPI `lifespan()` via `run_startup_stale_generation_recovery()`.
+     - Startup recovery honors `app.dependency_overrides[get_db]` when overridden and skips cleanly returning `0` on unmigrated/incomplete databases.
+     - Both startup (`startup_cleanup`) and claim-time recovery (`claim_retry`, `claim_supersede`) use atomic Compare-And-Swap SQL `UPDATE` statements checking `status = 'in_progress'`, exact `lease_token`, and expiry predicates with `rowcount == 1` verification, keeping active non-expired requests and completed replays untouched while preserving idempotency keys and SHA-256 `request_fingerprint` checks.
+     - Implemented `renew_generation_lease()` performing an atomic short `BEGIN IMMEDIATE` `UPDATE` gated on `status = 'in_progress'`, exact `lease_token`, and unexpired `lease_expires_at > now` (`rowcount == 1`), refusing expired or reclaimed leases without reclaiming ownership. Pre-LLM preparation invokes renewal cleanly before closing transactions when preparation consumes `>= 25%` of the lease and aborts immediately without calling the LLM or persisting if renewal fails.
+     - Enforced `lease_token` fencing in Phase 2 persistence (`_allocate_and_insert_draft` + fenced completion `UPDATE`) and `_mark_generation_request_failed_with_audit()`, preventing an obsolete worker from creating duplicate persisted `Draft` rows or overwriting a reclaimed attempt while keeping all LLM HTTP calls outside SQLite write transactions and locks.
+     - Logged non-sensitive append-only `draft_generation_recovered` audit events excluding prompts, custom instructions, emails, tokens, and credentials.
+  4. **Tests Executed and Results**:
+     - Added tests in `backend/tests/test_draft_persistence.py` and `backend/tests/test_drafts_api.py` covering explicit lease `<= llm_timeout_seconds` rejection (`==` and `<`), default safety-margin calculation, expired recovery, active non-expired protection, atomic lease renewal + obsolete/expired renewal rejection + pre-LLM failed-renewal abort, concurrent CAS claim races (with in-process mutex bypassed), fenced obsolete-worker failure and persistence rejection, completed-request replay preservation, fingerprint conflict enforcement across stale/recovered slots, `lifespan()` restart & incomplete-schema startup safety, and Alembic `upgrade("head")` / `downgrade("b83e1f2c9a04")` / `downgrade("4a386b6fd0d9")` roundtrip.
+     - Verified with `.\.venv\Scripts\pytest -c backend/pyproject.toml backend/tests/test_drafts_api.py backend/tests/test_drafts_ui.py backend/tests/test_draft_persistence.py -v` (`77` targeted cases) and full suite `.\.venv\Scripts\pytest -c backend/pyproject.toml backend/tests -v` (`270` total cases).
+- **Known Limitations**:
+  - Recovery triggers on application startup (`lifespan`) and on-demand during thread generation claims rather than via a background reaper thread (per architecture constraint avoiding background workers in Stage 4); if no new generation claims that thread and the server stays up without restarting, the stale `in_progress` row clears on the next startup or generation attempt for that thread.
+  - Because `GeminiProvider` and `OllamaProvider` use synchronous blocking `httpx.Client.post()` calls (with per-phase timeouts rather than a strict total wall-clock cap) and Stage 4 intentionally avoids spawning background heartbeat threads or rewriting providers to streaming/async orchestration, mid-HTTP automatic heartbeats do not run while a single `post()` call is blocked; `lease_token` fencing remains the authoritative safeguard preventing duplicate DB drafts if a slow active HTTP call ever outlives its lease and is reclaimed.
+
+---
+
 ## Current Status
 
 - **Current Stage**: Stage 4 — AI Draft Generation Engine
-- **Current Task**: Task 3 Completed (Thread Initialization, Draft Persistence and Version Management)
+- **Current Task**: Stage 4 Task 4 & Stale Generation Recovery Completed (Ready for Final Review)
 - **Outstanding Work**:
-  - Stage 4, Task 4: UI Integration and Manual Review
-  - Subsequent Stages (Stages 5 to 9)
+  - Commit and push accepted Stage 4 Task 4 changes once reviewed
+  - Stage 5: Approval Integrity & Sending Safeguards (awaiting authorization)
 - **Exact Next Action**:
-  - Await user review and authorization before proceeding to Stage 4, Task 4.
+  - Await user review and approval of Stage 4 Task 4 (including stale generation recovery) before committing/pushing and starting Stage 5.
 - **Any Unresolved Errors**:
   - None.
