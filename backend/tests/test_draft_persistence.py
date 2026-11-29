@@ -961,11 +961,89 @@ def test_alembic_migration_upgrade_downgrade_roundtrip(monkeypatch):
                 "SELECT sql FROM sqlite_master WHERE type='index' AND name=?",
                 ("uq_drafts_initial_version",),
             ).fetchone()
+            gen_req_tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                ("draft_generation_requests",),
+            ).fetchone()
+            gen_req_indexes = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=?",
+                    ("draft_generation_requests",),
+                ).fetchall()
+            }
+            gen_req_cols = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(draft_generation_requests)").fetchall()
+            }
             conn.close()
             assert idx_after_reupgrade is not None
+            assert gen_req_tbl is not None
+            assert {
+                "uq_draft_gen_req_thread_key",
+                "uq_draft_gen_inflight_initial",
+                "uq_draft_gen_inflight_followup",
+                "ix_draft_gen_req_inflight_lease",
+            }.issubset(gen_req_indexes)
+            assert {"started_at", "lease_expires_at", "lease_token"}.issubset(gen_req_cols)
+
+            # Single-step downgrade to b83e1f2c9a04 drops lease columns/index cleanly while preserving unique indexes
+            command.downgrade(cfg, "b83e1f2c9a04")
+            conn = sqlite3.connect(db_file)
+            gen_req_cols_b83 = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(draft_generation_requests)").fetchall()
+            }
+            gen_req_indexes_b83 = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=?",
+                    ("draft_generation_requests",),
+                ).fetchall()
+            }
+            conn.close()
+            assert "lease_token" not in gen_req_cols_b83
+            assert "lease_expires_at" not in gen_req_cols_b83
+            assert "started_at" not in gen_req_cols_b83
+            assert "ix_draft_gen_req_inflight_lease" not in gen_req_indexes_b83
+            assert {
+                "uq_draft_gen_req_thread_key",
+                "uq_draft_gen_inflight_initial",
+                "uq_draft_gen_inflight_followup",
+            }.issubset(gen_req_indexes_b83)
+
+            command.upgrade(cfg, "head")
         finally:
             os.chdir(orig_cwd)
             get_settings.cache_clear()
+
+
+def test_lease_configuration_compatibility_with_llm_timeout():
+    """Default lease adds a safety margin above llm_timeout_seconds; explicit leases <= timeout are rejected."""
+    default_cfg = Settings(gemini_api_key=None)
+    assert default_cfg.llm_timeout_seconds == 60.0
+    assert default_cfg.draft_generation_lease_seconds is None
+    assert default_cfg.effective_draft_generation_lease_seconds() == 90.0
+
+    longer_timeout = Settings(llm_timeout_seconds=120.0)
+    assert longer_timeout.effective_draft_generation_lease_seconds() == 150.0
+
+    explicit_valid = Settings(llm_timeout_seconds=45.0, draft_generation_lease_seconds=60.0)
+    assert explicit_valid.effective_draft_generation_lease_seconds() == 60.0
+
+    # Explicit lease EQUAL to LLM timeout leaves no margin and must be rejected
+    with pytest.raises(ValueError, match="llm_timeout_seconds"):
+        Settings(llm_timeout_seconds=60.0, draft_generation_lease_seconds=60.0)
+
+    # Explicit lease SHORTER than LLM timeout must be rejected
+    with pytest.raises(ValueError, match="llm_timeout_seconds"):
+        Settings(llm_timeout_seconds=60.0, draft_generation_lease_seconds=30.0)
+
+    with pytest.raises(ValueError):
+        Settings(llm_timeout_seconds=0.0)
+
+    with pytest.raises(ValueError):
+        Settings(llm_timeout_seconds=10.0, draft_generation_lease_seconds=-1.0)
 
 
 def test_provider_missing_credentials_does_not_persist_draft(test_db):
