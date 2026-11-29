@@ -24,22 +24,38 @@ logger = logging.getLogger("tandora")
 
 
 def run_startup_stale_generation_recovery() -> int:
-    """Recover expired 'in_progress' draft generation requests during startup."""
+    """Recover expired 'in_progress' draft generation requests during startup without leaking DB sessions."""
     override = app.dependency_overrides.get(get_db)
     if override is not None:
         resource = override()
         if hasattr(resource, "__next__"):
             db = next(resource)
+            exc_thrown = False
             try:
                 return recover_stale_generation_requests_if_ready(db)
-            finally:
+            except BaseException as exc:
+                exc_thrown = True
                 try:
-                    next(resource)
+                    resource.throw(exc)
                 except StopIteration:
-                    pass
+                    return 0
+                raise
+            finally:
+                if not exc_thrown:
+                    try:
+                        next(resource)
+                    except StopIteration:
+                        pass
                 if hasattr(resource, "close"):
                     resource.close()
-        return recover_stale_generation_requests_if_ready(resource)
+        if hasattr(resource, "__enter__") and hasattr(resource, "__exit__"):
+            with resource as db:
+                return recover_stale_generation_requests_if_ready(db)
+        try:
+            return recover_stale_generation_requests_if_ready(resource)
+        finally:
+            if hasattr(resource, "close"):
+                resource.close()
 
     db = SessionLocal()
     try:
