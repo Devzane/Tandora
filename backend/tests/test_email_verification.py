@@ -12,8 +12,8 @@ import tempfile
 
 import httpx
 import pytest
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.orm import selectinload, sessionmaker
 from app.models import Base
 
 from app.config import MissingCredentialError, Settings
@@ -28,9 +28,11 @@ from app.services.verification_service import (
     get_cached_verification,
     get_email_lock_registry,
     get_latest_verification,
+    get_latest_verifications_by_email_ids,
     get_verification_stats,
     is_address_usable,
     map_reoon_status,
+    pick_latest_verification,
     verify_email_address,
 )
 
@@ -967,3 +969,107 @@ def test_failed_forced_verification_preserves_existing_valid_cache(test_db, samp
     usable, reason = is_address_usable(test_db, email_obj.id)
     assert usable is True
     assert reason == "safe"
+
+
+def test_latest_verification_tie_breaker_uses_highest_id_across_all_paths(
+    test_db, sample_contact_and_email
+):
+    """Verify identical verified_at timestamps consistently select the highest ID across DB and in-memory paths."""
+    contact, email_obj = sample_contact_and_email
+
+    second_email = EmailAddress(
+        contact_id=contact.id,
+        address="jane.alt@example.com",
+        source="manual",
+        is_primary=0,
+    )
+    test_db.add(second_email)
+    test_db.commit()
+    test_db.refresh(second_email)
+
+    tied_ts = datetime.now(timezone.utc).replace(tzinfo=None)
+    expires_ts = tied_ts + timedelta(days=30)
+
+    # First email: older ID is 'invalid', newer ID is 'safe'
+    v1 = EmailVerification(
+        email_address_id=email_obj.id,
+        status="invalid",
+        catch_all_approved=0,
+        credits_used=1,
+        verified_at=tied_ts,
+        expires_at=expires_ts,
+    )
+    test_db.add(v1)
+    test_db.flush()
+
+    v2 = EmailVerification(
+        email_address_id=email_obj.id,
+        status="safe",
+        catch_all_approved=0,
+        credits_used=1,
+        verified_at=tied_ts,
+        expires_at=expires_ts,
+    )
+    test_db.add(v2)
+    test_db.flush()
+
+    # Second email: reverse status order ('safe' lower ID, 'invalid' higher ID)
+    v3 = EmailVerification(
+        email_address_id=second_email.id,
+        status="safe",
+        catch_all_approved=0,
+        credits_used=1,
+        verified_at=tied_ts,
+        expires_at=expires_ts,
+    )
+    test_db.add(v3)
+    test_db.flush()
+
+    v4 = EmailVerification(
+        email_address_id=second_email.id,
+        status="invalid",
+        catch_all_approved=0,
+        credits_used=1,
+        verified_at=tied_ts,
+        expires_at=expires_ts,
+    )
+    test_db.add(v4)
+    test_db.commit()
+
+    assert v1.verified_at == v2.verified_at
+    assert v1.id < v2.id
+    assert v3.verified_at == v4.verified_at
+    assert v3.id < v4.id
+
+    # 1. Single-address DB retrieval path
+    latest_single_1 = get_latest_verification(test_db, email_obj.id)
+    latest_single_2 = get_latest_verification(test_db, second_email.id)
+    assert latest_single_1 is not None and latest_single_1.id == v2.id
+    assert latest_single_1.status == "safe"
+    assert latest_single_2 is not None and latest_single_2.id == v4.id
+    assert latest_single_2.status == "invalid"
+
+    # 2. Batch DB retrieval path
+    batch = get_latest_verifications_by_email_ids(test_db, [email_obj.id, second_email.id])
+    assert batch[email_obj.id].id == v2.id
+    assert batch[second_email.id].id == v4.id
+
+    # 3. In-memory selection path (both list orders and eager-loaded ORM relationship)
+    assert pick_latest_verification([v1, v2]).id == v2.id
+    assert pick_latest_verification([v2, v1]).id == v2.id
+    assert pick_latest_verification([v3, v4]).id == v4.id
+    assert pick_latest_verification([v4, v3]).id == v4.id
+
+    test_db.expire_all()
+    loaded_emails = (
+        test_db.execute(
+            select(EmailAddress)
+            .options(selectinload(EmailAddress.verifications))
+            .where(EmailAddress.id.in_([email_obj.id, second_email.id]))
+        )
+        .scalars()
+        .all()
+    )
+    loaded_by_id = {em.id: pick_latest_verification(em.verifications) for em in loaded_emails}
+    assert loaded_by_id[email_obj.id].id == latest_single_1.id == batch[email_obj.id].id == v2.id
+    assert loaded_by_id[second_email.id].id == latest_single_2.id == batch[second_email.id].id == v4.id
