@@ -175,7 +175,7 @@ End-to-end capture verified in Chrome browser; all tests pass.
 ## Stage 3: Email Verification (Reoon)
 
 ### Objective
-Integrate Reoon Email Verifier API to validate deliverability, enforce 30-day result caching, gate catch-all addresses behind mandatory manual approval, and track credit consumption.
+Integrate Reoon Email Verifier API to validate deliverability, enforce 30-day result caching, apply automated classification (`safe`, `catch-all`, `role_account` approved; unusable statuses suppressed), and track credit consumption.
 
 ### Dependencies
 Stage 1 complete.
@@ -183,10 +183,9 @@ Stage 1 complete.
 ### Features
 - Reoon API client module with timeout handling and error mapping.
 - 30-day caching: check `email_verifications` before calling Reoon.
-- Verification classification: `safe`, `catch-all`, `invalid`, `unknown`, `role_account`, `disposable`.
-- Catch-all review gate: `catch-all` addresses held in review queue; require explicit manual approval (`catch_all_approved = 1`) via `POST /api/v1/emails/{id}/approve-catchall`.
-- Permanent block on `invalid`, `unknown`, and `disposable` addresses.
-- Local UI verification badge and catch-all approval toggle.
+- Verification classification: `safe`, `catch-all`, `invalid`, `unknown`, `role_account`, `disposable`, `spamtrap`, `disabled`, `inbox_full`.
+- Confirmed Stage 3 deliverability policy: `safe`, `catch-all`, and `role_account` are automatically approved (`is_address_usable()`); `invalid`, `unknown`, `disposable`, `spamtrap`, `disabled`, and `inbox_full` are automatically suppressed (reversible via manual review). Verification does not authorize sending without explicit draft approval.
+- Local UI verification badges and suppression status.
 - Credit tracking: log credits consumed per verification.
 
 ### Expected Files / Modules
@@ -199,14 +198,14 @@ backend/app/
 
 ### Tests
 - Verify `safe` address with mocked Reoon $\rightarrow$ eligible for drafting.
-- Verify `catch-all` address $\rightarrow$ held in review queue until approved.
+- Verify `catch-all` and `role_account` addresses $\rightarrow$ automatically approved and eligible via `is_address_usable()`.
 - Verify `invalid` address $\rightarrow$ blocked from outreach.
 - Cache test: second verification of same address within 30 days does not call external API.
 - Reoon outage test: returns actionable error, does not mark address as verified.
 
 ### Acceptance Criteria
-- Deliverability accurately classified.
-- Catch-all gate enforced: no catch-all address can be used without explicit user action.
+- Deliverability accurately classified across all 9 Power Mode statuses.
+- Unusable/suppressed addresses cannot be used; verification does not bypass draft approval.
 
 ### Definition of Done
 Verification service and local UI integration passing all mocked tests.
@@ -261,50 +260,62 @@ All draft service tests pass with mocked providers; local UI displays draft revi
 
 ## Stage 5: Approval & Sending Safeguards
 
+> Authoritative specification: [STAGE_5_SPECIFICATION.md](STAGE_5_SPECIFICATION.md).
+
 ### Objective
-Implement approval integrity with SHA-256 content hashing, persistent send-attempt lifecycle state machine, delivery serialization lock, 20/day quota, and dry-run mode.
+Implement approval integrity with 6-part SHA-256 content hashing and historical approval preservation, persistent send-attempt lifecycle state machine (`pending` $\rightarrow$ `sending` $\rightarrow$ `accepted` / `failed` / `unknown`), dispatch-aware `1..20`/day quota, dry-run isolation, provider safety boundaries (live sending disabled by default; no Zoho Free SMTP in Stage 5), lease recovery, and manual reconciliation.
 
 ### Dependencies
 Stage 4 complete.
 
 ### Features
-- Approval endpoint (`POST /api/v1/drafts/{id}/approve`):
-  - Calculates $\text{SHA256}(\text{recipient} + \text{"\textbackslash n"} + \text{subject} + \text{"\textbackslash n"} + \text{body} + \text{"\textbackslash n"} + \text{draft\_id} + \text{"\textbackslash n"} + \text{version})$.
-  - Stores hash and content snapshots in `approvals` table.
-- Invalidation on edit: modifying a draft creates version $N+1$, invalidating approval for version $N$.
-- 10-point pre-send checklist enforcement against persistent database records.
-- Persistent send-attempt lifecycle (`send_attempts`): `pending` $\rightarrow$ `sending` $\rightarrow$ `sent` / `failed` / `unknown`.
-- Idempotency key generated and committed before transmission.
-- Delivery lock: Python in-process mutex serializing send operations.
-- Dry-run mode (`dry_run = true` default): executes full pipeline, validates hash, records lifecycle states, and simulates delivery without SMTP connection.
-- Global pause toggle (`POST /api/v1/settings/pause`, `POST /api/v1/settings/resume`).
+- Approval & revocation endpoints (`POST /api/v1/drafts/{id}/approve`, `POST /api/v1/drafts/{id}/revoke`):
+  - Calculates 6-part $\text{SHA256}(\text{str(selected\_email\_address\_id)} + \text{"\textbackslash n"} + \text{address.strip().lower()} + \text{"\textbackslash n"} + \text{subject.strip()} + \text{"\textbackslash n"} + \text{normalize\_newlines(body).strip()} + \text{"\textbackslash n"} + \text{str(draft\_id)} + \text{"\textbackslash n"} + \text{str(version)})$.
+  - Preserves historical approvals (`Draft.approvals` one-to-many; `status` `'active' | 'revoked' | 'invalidated'`) with active-only partial unique indexes.
+- Invalidation & sequence locks: editing or regenerating creates `vN+1` and marks prior active approvals `'invalidated'`; sequence-level checks block edits/regeneration while active, uncertain, or accepted live attempts, live `outreach_events`, or in-flight/unknown dry-run attempts exist.
+- 10-point pre-send checklist enforcement against persistent database records (including `is_address_usable()` for `safe`, `catch-all`, `role_account`, zero hard bounces, exact snapshot + 6-part hash verification).
+- Persistent send-attempt lifecycle (`send_attempts`): `pending` $\rightarrow$ `sending` $\rightarrow$ `accepted` / `failed` / `unknown` with `delivery_outcome` (`NULL` while `pending`/`sending`), `dispatch_started`, pure 64-char SHA-256 `idempotency_key`, `lease_token` CAS fencing, and startup/claim-time lease recovery.
+- Concurrency & lock contention: `BEGIN IMMEDIATE`, `PRAGMA busy_timeout=5000`, partial unique indexes, and bounded lock-contention handling with zero provider dispatch after reservation/transaction failures.
+- Provider abstraction (`EmailDeliveryProvider`, `DryRunEmailProvider`, `email_factory.py`): `DRY_RUN=true` and `ALLOW_LIVE_SENDING=false` defaults, zero auto-fallback, and explicit rejection of Zoho Free / unsupported live providers in Stage 5.
+- Dry-run isolation: executes full validation and lifecycle tracking with `dry_run = 1`, separate dry-run quota pool, zero `outreach_events` (`CHECK (dry_run = 0)`), and zero mutation of `outreach_threads.status`.
+- Operator reconciliation (`POST /api/v1/send-attempts/{id}/reconcile`) and global controls (`POST /api/v1/sending/pause`, `POST /api/v1/sending/resume`, `1..20` daily limit).
 
 ### Expected Files / Modules
 ```
 backend/app/
+├── providers/
+│   ├── email_interface.py      # EmailDeliveryProvider protocol, EmailMessage, DeliveryResult
+│   └── email_factory.py        # DRY_RUN / ALLOW_LIVE_SENDING / provider gating
+├── integrations/
+│   └── dry_run_email.py        # DryRunEmailProvider simulation adapter
 ├── services/
-│   ├── approval_service.py     # Content hash calculation & validation
-│   └── send_guard_service.py   # 10 pre-send checks & mutex lock
+│   ├── approval_service.py     # 6-part SHA-256 hash, approval history & invalidation
+│   └── sending_service.py      # Pre-send checks, quota, lifecycle, lease recovery & reconciliation
+├── schemas/
+│   └── sending.py              # Pydantic contracts for approval, send, controls, reconciliation
 ├── api/v1/
-│   ├── approvals.py
-│   └── sending.py              # Send attempt initiation
-└── models/send_attempt.py
+│   └── sending.py              # Approval, send, attempt, reconciliation, and control endpoints
+└── models/
+    ├── approval.py
+    ├── send_attempt.py
+    └── outreach_event.py
 ```
 
 ### Tests
-- Approval generates correct SHA-256 content hash.
-- Modifying draft after approval $\rightarrow$ send blocked due to hash mismatch.
-- Attempting to send unapproved draft $\rightarrow$ HTTP 403.
-- Attempting to send when paused or quota exceeded (20/day) $\rightarrow$ blocked.
-- Dry-run dispatch $\rightarrow$ send attempt transitions to `sent` with `dry_run = 1`, no SMTP socket opened.
-- Duplicate send attempt with same idempotency key $\rightarrow$ blocked.
+- Approval 6-part SHA-256 hash, snapshot/tamper detection, historical `revoked`/`invalidated` preservation, and sequence edit/regeneration locks.
+- Pure 64-char SHA-256 idempotency keys, replay (`200`), fingerprint conflict (`409`), and sequence partial unique index enforcement.
+- Dispatch-aware `1..20`/day quota accounting, `BEGIN IMMEDIATE` + `busy_timeout=5000` concurrency races, and independent-session/process SQLite lock-contention tests.
+- Dry-run isolation (`dry_run = 1`, zero `outreach_events`, unchanged `outreach_threads.status`, non-blocking for subsequent live send).
+- Provider gating (`DRY_RUN=true`, `ALLOW_LIVE_SENDING=false`, Zoho Free rejection, zero auto-fallback).
+- Lease recovery (`pending -> failed`, `sending -> unknown`), `lease_token` CAS fencing, and operator reconciliation (`accepted` / `failed`).
+- FK-safe Alembic `upgrade`/`downgrade` roundtrip and migration failure tests before `approvals` rebuild, during `approvals` rebuild, and during `outreach_events` rebuild.
 
 ### Acceptance Criteria
-- Approval integrity mathematically guaranteed by content hash.
-- Send-attempt lifecycle persisted in SQLite before any delivery attempt.
+- Approval integrity mathematically guaranteed by 6-part content hash and exact snapshot verification.
+- Send-attempt lifecycle persisted in SQLite before any provider dispatch; dry-run and live state strictly isolated.
 
 ### Definition of Done
-All Stage 5 safety tests pass; Local UI displays approval and send-attempt status.
+All Stage 5 safety, concurrency, migration, API, and UI tests pass with mocked providers; Local UI displays per-sequence status, approval controls, and reconciliation warnings.
 
 ---
 
@@ -337,8 +348,8 @@ backend/app/
 ```
 
 ### Tests
-- Mocked SMTP: successful transmission $\rightarrow$ record `outreach_events`, update `send_attempts.status = 'sent'`.
-- Mocked SMTP timeout $\rightarrow$ record `send_attempts.status = 'unknown'`.
+- Mocked compliant transport: successful transmission $\rightarrow$ record `outreach_events`, update `send_attempts.status = 'accepted'`.
+- Mocked transport timeout $\rightarrow$ record `send_attempts.status = 'unknown'`.
 - Mocked IMAP reply $\rightarrow$ thread updated to `replied`, all pending follow-ups suppressed.
 - Mocked IMAP hard bounce $\rightarrow$ address suppressed, bounce logged.
 
@@ -465,7 +476,7 @@ flowchart TD
     S0["Stage 0: Project Foundation\n(FastAPI, SQLite, Alembic, Health Test)"]
     S1["Stage 1: Core Data & Local UI\n(21 Models, Deduplication, Jinja2 Web UI)"]
     S2["Stage 2: Chrome Extension\n(MV3, LinkedIn Profiles/Posts, Overlays)"]
-    S3["Stage 3: Email Verification\n(Reoon Client, 30-day Cache, Catch-All Gate)"]
+    S3["Stage 3: Email Verification\n(Reoon Client, 30-day Cache, Auto-Policy)"]
     S4["Stage 4: AI Draft Generation\n(Gemini/Ollama, Context, Versioning)"]
     S5["Stage 5: Approval & Sending Safeguards\n(SHA-256 Hashes, Send Attempts, Dry-Run, Quota)"]
     S6["Stage 6: Zoho Email Integration\n(SMTP TLS, IMAP Poller, Reply/Bounce Suppression)"]
