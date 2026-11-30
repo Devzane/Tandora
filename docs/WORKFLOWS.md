@@ -134,7 +134,7 @@ flowchart TD
 
 **Steps**:
 1. User navigates to `http://127.0.0.1:8000/` in Chrome.
-2. **Dashboard**: User checks key counts (total prospects, pending drafts, unapproved catch-alls, sent today out of 20).
+2. **Dashboard**: User checks key counts (total prospects, outreach threads, suppressed addresses, Reoon credits used, today's quota usage out of `daily_sending_limit` (`1..20`, default `20`), and global pause/dry-run status).
 3. **Organizations**: User views organization list, adds descriptions, edits websites, or flags organization-level suppression.
 4. **Contacts**: User views contacts, inspects normalized LinkedIn URLs, reviews duplicate warning flags (`duplicate_flag = 1`), and merges or approves distinct identities.
 5. **Emails & Phones**: User inspects contact channels, viewing provenance tags (`ContactOut`, `Apollo`, etc.) and verified deliverability badges.
@@ -144,7 +144,7 @@ flowchart TD
 
 ## Workflow 5: Email Verification via Reoon
 
-**Purpose**: Verify deliverability and enforce catch-all review before draft generation.
+**Purpose**: Verify deliverability via Reoon (`mode=power`) and enforce Stage 3 eligibility before draft generation.
 
 ```mermaid
 flowchart TD
@@ -196,7 +196,7 @@ flowchart TD
 
 **Steps**:
 1. User navigates to Outreach Thread in Local UI and clicks **"Generate AI Draft"**.
-2. Backend verifies that the thread's `selected_email_address_id` is verified (`safe` or approved `catch-all`).
+2. Backend verifies that the thread's `selected_email_address_id` is eligible via `is_address_usable()` (`safe`, `catch-all`, or `role_account`, unexpired and unsuppressed).
 3. Backend checks that contact and organization are not suppressed.
 4. Backend retrieves context:
    - Organization name, description, website.
@@ -210,71 +210,66 @@ flowchart TD
 
 ---
 
-## Workflow 7: Review, Edit & Approve Draft with SHA-256 Content Hash
+## Workflow 7: Review, Edit & Approve Draft with 6-Part SHA-256 Content Hash
 
-**Purpose**: Guarantee that an email can only be sent if its content is bit-for-bit identical to what the user explicitly approved.
+**Purpose**: Guarantee that an email can only be sent if its content and locked recipient are bit-for-bit identical to what the user explicitly approved, while preserving historical approval records.
 
 ```mermaid
 flowchart TD
     A[User reviews draft in Local UI] --> B{User edits draft text?}
-    B -->|Yes| C[PUT /api/v1/drafts/id: Insert new version with is_edited = 1]
-    B -->|No| D[Keep current draft version]
-    C --> E[User reviews new version]
+    B -->|Yes| C[PUT /api/v1/drafts/id: Insert vN+1 with is_edited = 1 & invalidate prior active approvals]
+    B -->|No| D[Keep current latest draft version]
+    C --> E[User reviews latest version]
     D --> E
     E --> F[User clicks 'Approve Draft']
     F --> G[POST /api/v1/drafts/id/approve]
-    G --> H[Compute SHA-256 hash over recipient + subject + body + draft_id + version]
-    H --> I[Insert record into approvals table with approved_content_hash]
-    I --> J[Update outreach_threads status = 'approved']
+    G --> H[Compute 6-part SHA-256 hash over selected_email_address_id + address + subject + normalized body + draft_id + version]
+    H --> I[Mark prior active sequence approval invalidated & insert active record into approvals]
+    I --> J[Initial draft: outreach_threads status = 'approved' / Follow-up: thread keeps 'sent']
     J --> K[Write audit_log: draft_approved]
 ```
 
 **Steps**:
-1. User reviews the draft in the Local UI.
-2. If user modifies subject or body:
-   - Backend creates a new row in `drafts` with `is_edited = 1` and `version = N+1`.
-   - Any prior approval on version $N$ is invalid for version $N+1$.
+1. User reviews the latest draft in the Local UI.
+2. If user modifies subject or body (or regenerates):
+   - Backend creates a new row in `drafts` (`vN+1`) and marks any active approval in that sequence `'invalidated'` (preserving historical rows; blocked if sequence has active/uncertain/accepted live sends, live `outreach_events`, or in-flight/unknown dry-run sends).
 3. When satisfied, user clicks **"Approve Draft"**.
-4. Backend calculates SHA-256 hash:
-   $$\text{approved\_content\_hash} = \text{SHA256}(\text{recipient} + \text{"\textbackslash n"} + \text{subject} + \text{"\textbackslash n"} + \text{body} + \text{"\textbackslash n"} + \text{draft\_id} + \text{"\textbackslash n"} + \text{version})$$
-5. Backend inserts approval record in `approvals` table storing the hash and content snapshots.
-6. Thread status transitions to `approved`.
+4. Backend calculates the 6-part SHA-256 hash:
+   $$\text{approved\_content\_hash} = \text{SHA256}\Big(\text{str(selected\_email\_address\_id)} + \text{"\textbackslash n"} + \text{address.strip().lower()} + \text{"\textbackslash n"} + \text{subject.strip()} + \text{"\textbackslash n"} + \text{normalize\_newlines(body).strip()} + \text{"\textbackslash n"} + \text{str(draft\_id)} + \text{"\textbackslash n"} + \text{str(version)}\Big)$$
+5. Backend inserts an `active` approval record in `approvals` storing `selected_email_address_id`, `draft_type`, `followup_number`, the hash, and exact content snapshots.
+6. Initial approvals transition `outreach_threads.status` to `approved`; follow-up approvals preserve `outreach_threads.status = 'sent'` while displaying per-sequence status badges.
 
 ---
 
 ## Workflow 8: Send Approved Email via Persistent Send Attempt Lifecycle
 
-**Purpose**: Deliver email safely with zero risk of duplicate delivery, enforcing all 10 pre-send checks and persistent state machine tracking.
+**Purpose**: Deliver email safely with zero risk of duplicate delivery, enforcing all 10 pre-send checks, dispatch-aware quota accounting, dry-run isolation, and persistent state machine tracking.
 
 **10 Mandatory Pre-Send Checks**:
-1. Valid approval exists for the exact current draft version.
-2. Global pause toggle is disabled (`sending_paused == 'false'`).
-3. Global daily sending quota has not been exceeded ($< 20$ sent today).
-4. Contact is not suppressed (`contacts.suppressed == 0`).
-5. Selected email address is not suppressed (no hard bounce in `bounces`).
-6. Email address meets verification eligibility (`safe` or approved `catch-all`).
-7. Catch-all address has separate explicit approval (`catch_all_approved == 1`).
-8. Recipient has not already received an outbound email for this thread and event type.
-9. Outreach thread is eligible for sending (not `suppressed`, `replied`, `bounced`, or `closed`).
-10. Current draft content SHA-256 hash matches `approvals.approved_content_hash`.
+1. Active approval exists for the exact current `draft_id`, `outreach_thread_id`, and latest version in sequence.
+2. Global pause toggle is disabled (`app_config.sending_paused == 'false'`).
+3. Daily quota for active `dry_run` mode (`0` or `1`) is below `daily_sending_limit` (`1..20`, default `20`).
+4. Contact and associated companies are not suppressed (`suppressed == 0`).
+5. Selected email address is not suppressed (`email_addresses.suppressed == 0`) and has zero hard `Bounce` rows.
+6. Email address passes `is_address_usable()` (`safe`, `catch-all`, or `role_account`, unexpired).
+7. Recipient `selected_email_address_id` matches `thread.selected_email_address_id`, belongs to `thread.contact_id`, and matches `approval.selected_email_address_id` and normalized `approval.recipient_address`.
+8. Zero live `outreach_events` exist for this thread sequence, and zero conflicting `send_attempts` exist in the active mode.
+9. Outreach thread is eligible (`approved` for initial, `sent` for follow-up; not `sending`, `suppressed`, `replied`, `bounced`, or `closed`).
+10. Exact snapshot equality (`subject_snapshot == draft.subject`, `body_snapshot == draft.body`) and recalculated 6-part SHA-256 hash matches `approvals.approved_content_hash`.
 
 **Steps**:
-1. Dispatch triggered manually in UI or via Scheduler.
-2. In-process delivery serialization lock acquired (auxiliary process safeguard).
-3. SQLite transaction initiated (`BEGIN IMMEDIATE`) for authoritative quota verification, unique idempotency key validation, and attempt creation.
-4. Pre-send engine executes all 10 checks against persistent database records.
-5. If any check fails: send is aborted, `send_blocked` recorded in `audit_log`, transaction rolled back, in-process lock released.
-6. Unique deterministic `idempotency_key` generated (`SHA256(thread_id + "_" + draft_id + "_" + approval_id + "_" + attempt_number)`).
-7. Backend inserts `send_attempts` record with `status = 'pending'` and **COMMITS** the database transaction.
-8. Backend transitions `send_attempts.status = 'sending'`.
-9. **Mode Execution**:
-   - *If `dry_run = true`*: Simulated delivery; update `send_attempts.status = 'sent'`, `dry_run = 1`.
-   - *If `dry_run = false`*: Open TLS 587 socket to Zoho SMTP; transmit message.
-10. **Outcome Handling**:
-    - *SMTP 250 OK*: Update `send_attempts.status = 'sent'`, record `message_id`. Insert `outreach_events` record. Schedule follow-ups for days 3, 7, 14. Increment daily counter.
-    - *SMTP 5xx Permanent Failure*: Update `send_attempts.status = 'failed'`, record error message.
-    - *Connection Timeout / Mid-flight Disconnect*: Update `send_attempts.status = 'unknown'`. Flag for manual user reconciliation. **NEVER auto-resend an unknown attempt.**
-11. Release in-process delivery lock.
+1. Dispatch triggered manually in UI or via API (`POST /api/v1/drafts/{draft_id}/send`, optional `Idempotency-Key`).
+2. Auxiliary per-thread mutex acquired (`_draft_lock_registry.lock(thread_id)`), never held across external provider dispatch.
+3. Phase 1A (`BEGIN IMMEDIATE` with `PRAGMA busy_timeout=5000` and bounded lock-contention handling): execute all 10 checks, verify dispatch-aware daily quota, generate pure 64-char SHA-256 `idempotency_key`, insert `send_attempts` (`status = 'pending'`, `dispatch_started = 0`, `delivery_outcome = NULL`, `lease_token`), and **COMMIT**.
+4. Validate provider configuration (`provider.validate_configuration()`) and `EmailMessage` headers; any pre-dispatch failure updates `status = 'failed'`, `delivery_outcome = 'failed'`, `dispatch_started = 0` (releasing quota slot) without invoking `provider.send()`.
+5. Phase 1B (`BEGIN IMMEDIATE`): commit `status = 'sending'`, `dispatch_started = 1`, `started_at = now` (and `outreach_threads.status = 'sending'` for live initial sends only).
+6. **Mode Execution**:
+   - *If `DRY_RUN = true`*: `DryRunEmailProvider` simulates delivery with `dry_run = 1`; **never** creates `outreach_events` and **never** mutates `outreach_threads.status`.
+   - *If `DRY_RUN = false` and `ALLOW_LIVE_SENDING = true`*: configured authorized `EmailDeliveryProvider` dispatches message (Zoho Free SMTP is unsupported and rejected in Stage 5; zero automatic provider fallback).
+7. **Phase 2 CAS Outcome Handling** (fenced on `status = 'sending' AND lease_token = :token`):
+   - *Accepted*: Update `status = 'accepted'`, `delivery_outcome = 'accepted'`, record `message_id`. If `dry_run = 0`, insert `outreach_events` and transition live initial thread to `'sent'` (follow-up threads remain `'sent'`). Note: provider acceptance does not prove inbox delivery.
+   - *Definitive Rejection (`PermanentDeliveryError`)*: Update `status = 'failed'`, `delivery_outcome = 'failed'`, record sanitized error; restore live initial thread to `'approved'`. Slot remains consumed (`dispatch_started = 1`); explicit manual retry only.
+   - *Timeout / Indeterminate Error*: Update `status = 'unknown'`, `delivery_outcome = 'unknown'`. Return `409 Conflict` (`reconciliation_required=true`). **NEVER auto-resend**; require explicit operator reconciliation (`accepted` or `failed`) with duplicate-send risk clearly communicated.
 
 ---
 
