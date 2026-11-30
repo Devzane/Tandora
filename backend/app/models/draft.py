@@ -35,6 +35,6 @@ class Draft(Base):
     )
 
     thread = relationship("OutreachThread", back_populates="drafts")
-    approval = relationship("Approval", back_populates="draft", uselist=False, cascade="all, delete-orphan")
+    approvals = relationship("Approval", back_populates="draft", cascade="all, delete-orphan")
     send_attempts = relationship("SendAttempt", back_populates="draft")
     events = relationship("OutreachEvent", back_populates="draft")
