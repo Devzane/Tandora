@@ -2,9 +2,15 @@
 
 import os
 from collections.abc import Generator
+from datetime import datetime, timezone
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker, DeclarativeBase, Session
 from app.config import get_settings
+
+
+def utc_now_naive() -> datetime:
+    """Return current UTC timestamp stripped of tzinfo for consistent SQLite DateTime storage."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class Base(DeclarativeBase):
@@ -67,10 +73,11 @@ def ensure_audit_log_triggers(connection_or_cursor):
 
 @event.listens_for(engine, "connect")
 def set_sqlite_pragmas(dbapi_connection, connection_record):
-    """Mandatory SQLite Pragmas: enforce foreign keys, Write-Ahead Logging, and audit log immutability."""
+    """Mandatory SQLite Pragmas: enforce foreign keys, WAL mode, busy timeout, and audit log immutability."""
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA foreign_keys=ON;")
     cursor.execute("PRAGMA journal_mode=WAL;")
+    cursor.execute("PRAGMA busy_timeout=5000;")
     ensure_audit_log_triggers(cursor)
     cursor.close()
 
