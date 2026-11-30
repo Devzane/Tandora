@@ -38,10 +38,10 @@ The application binds strictly to `127.0.0.1:8000`. No cloud infrastructure, con
 3. **Opportunities / Prospects**: Track employment and freelance opportunities, statuses (`active`, `paused`, `closed`, `won`, `lost`), and linked decision-makers.
 4. **Contacts**: Contact profiles, normalized LinkedIn URLs, titles, locations, notes, duplicate warning flags, and linked opportunities.
 5. **Emails & Phone Numbers**: Individual records with full provenance (source: `ContactOut`, `Apollo`, `LinkedIn`, `manual`; source URL, timestamp) and deliverability status.
-6. **Email Verification**: Reoon verification trigger, cached results viewer, credit consumption stats, and manual catch-all approval toggle.
-7. **Outreach Threads & Drafts**: Thread history, selected email address, draft generator, version history viewer, side-by-side diffs, and editor.
-8. **Approval Center**: Content review, SHA-256 approval content hash generation, approval/rejection actions, and approval revocation.
-9. **Send Attempts & Outbound Queue**: Persistent send attempt lifecycle viewer (`pending`, `sending`, `sent`, `failed`, `unknown`), dry-run toggle, error logs, and manual reconciliation for unknown states.
+6. **Email Verification**: Reoon verification trigger, cached results viewer, credit consumption stats, and automated verification classification badges (`safe`, `catch-all`, `role_account` vs suppressed statuses).
+7. **Outreach Threads & Drafts**: Thread history, locked selected email address, draft generator, version history viewer, per-sequence status badges (`Draft`, `Approved`, `Sending`, `Sent`, `Failed`, `Unknown`), and editor.
+8. **Approval Center**: Content review, 6-part SHA-256 approval content hash generation, approval/revocation actions, and preserved approval history.
+9. **Send Attempts & Outbound Queue**: Persistent send attempt lifecycle viewer (`pending`, `sending`, `accepted`, `failed`, `unknown`), dry-run/live mode isolation, sanitized error logs, and explicit manual reconciliation for `unknown` states with duplicate-send risk notice.
 10. **Suppression Management**: Person-level, address-level, and organization-level suppression lists with reason tracking and audit trail.
 11. **Google Sheets Sync**: Manual sync trigger, diff inspection, conflict resolution table, and sync history.
 
@@ -71,23 +71,21 @@ The application binds strictly to `127.0.0.1:8000`. No cloud infrastructure, con
 ### 2.5 Approval & Content Hashing Service
 
 **Responsibilities**:
-- Guarantees that only the exact content reviewed and approved by the user can be dispatched.
-- Generates a SHA-256 hash over: `recipient_address + "\n" + subject + "\n" + body + "\n" + str(draft_id) + "\n" + str(version)`.
-- Persists the hash in `approvals.approved_content_hash`.
-- Validates the hash immediately prior to delivery. Rejects sending if draft content or recipient has been modified since approval.
-- Enforces approval invalidation: any draft edit creates a new version (`is_edited = 1`) requiring fresh approval.
+- Guarantees that only the exact content and locked recipient reviewed and approved by the user can be dispatched.
+- Generates a 6-part SHA-256 hash over: `str(selected_email_address_id) + "\n" + address.strip().lower() + "\n" + subject.strip() + "\n" + normalize_newlines(body).strip() + "\n" + str(draft_id) + "\n" + str(version)`.
+- Persists historical approvals (`Draft.approvals` one-to-many; `status` `'active' | 'revoked' | 'invalidated'`) with active-only partial unique constraints.
+- Validates active approval status, exact snapshots (`subject_snapshot`, `body_snapshot`), latest version, recipient binding, and recalculated 6-part hash immediately prior to delivery.
+- Enforces approval invalidation and sequence locks: any edit or regeneration creates `vN+1` and marks prior active approvals `'invalidated'`, while blocking modification of sequences with active, uncertain, or accepted sends.
 
 ### 2.6 Email Delivery & Persistent Send Attempt Service
 
 **Responsibilities**:
-- Executes the persistent send attempt lifecycle:
-  $$\text{Pre-Send Checks} \rightarrow \text{Persist 'pending' Attempt} \rightarrow \text{Commit DB} \rightarrow \text{Transition 'sending'} \rightarrow \text{Dispatch SMTP} \rightarrow \text{Commit 'sent'/'failed'/'unknown'}$$
-- Prevents duplicate sends using unique idempotency keys (`send_attempts.idempotency_key` with a database-level `UNIQUE` constraint).
-- Authoritatively enforces daily sending quotas (maximum 20 emails globally), duplicate send prevention, and concurrent follow-up claims using SQLite-backed transactional coordination (`BEGIN IMMEDIATE` atomic check-and-insert).
-- Employs an auxiliary in-process lock (`threading.Lock`) as a secondary safeguard to reduce in-process contention, while SQLite constraints remain authoritative across processes and restarts.
-- Manages the daily sending quota based on persistent records in `outreach_events` and `send_attempts`.
-- Enforces dry-run mode (`dry_run = true` by default) for zero-risk pipeline validation.
-- Flags delivery anomalies as `unknown` when SMTP connections drop mid-flight; disables automated resending on `unknown` attempts and mandates manual reconciliation.
+- Executes the two-phase persistent send attempt lifecycle:
+  $$\text{Pre-Send Checks} \rightarrow \text{Phase 1A: 'pending' (dispatch\_started=0)} \rightarrow \text{Phase 1B: 'sending' (dispatch\_started=1)} \rightarrow \text{Invoke Provider} \rightarrow \text{Phase 2 CAS: 'accepted'/'failed'/'unknown'}$$
+- Prevents duplicate sends using pure 64-char SHA-256 `idempotency_key` values and sequence-scoped partial unique indexes partitioned by `dry_run`.
+- Authoritatively enforces `1..20` daily sending quotas (default `20`, tracked via `dispatch_started` separately per `dry_run` mode) using SQLite `BEGIN IMMEDIATE`, `PRAGMA busy_timeout=5000`, `lease_token` CAS fencing, and bounded lock-contention handling (zero provider dispatch after reservation/transaction failures).
+- Enforces `DRY_RUN=true` and `ALLOW_LIVE_SENDING=false` defaults, rejects Zoho Free SMTP in Stage 5 with zero automatic provider fallback, and guarantees dry-run attempts never mutate `outreach_threads.status` or insert `outreach_events` (`CHECK (dry_run = 0)`).
+- Flags indeterminate failures or expired `sending` leases as `unknown` (`409 Conflict`); disables automated resending and mandates explicit operator reconciliation with duplicate-send risk communicated. Note: an `accepted` outcome indicates provider relay acceptance, not guaranteed inbox delivery.
 
 ### 2.7 Inbox Monitoring & Suppression Service
 
@@ -260,35 +258,29 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A[Draft generated with version N] --> B[User reviews draft in Local Web UI]
+    A[Latest draft version N] --> B[User reviews draft in Local Web UI]
     B --> C[User clicks 'Approve Draft']
-    C --> D[Compute SHA-256 Hash of recipient + subject + body + draft_id + version]
-    D --> E[Insert into approvals table with approved_content_hash]
-    E --> F[Update outreach_threads status = 'approved']
+    C --> D[Compute 6-part SHA-256 Hash over email_id + address + subject + norm_body + draft_id + version]
+    D --> E[Invalidate prior active in sequence & insert active Approval row]
+    E --> F[Initial: thread status = 'approved' / Follow-up: thread keeps 'sent']
     
-    F --> G[Send triggered manually or via Scheduler]
-    G --> H[Acquire Delivery Mutex / Lock]
-    H --> I[Verify 10 Pre-Send Checks against persistent DB]
-    I --> J{All 10 Checks Pass?}
+    F --> G[Send triggered via UI or API]
+    G --> H[Acquire per-thread mutex & open BEGIN IMMEDIATE with busy_timeout=5000]
+    H --> I[Verify 10 Pre-Send Checks, snapshots & 6-part hash]
+    I --> J{All Checks Pass?}
     J -->|No| K[Abort send, write send_blocked to audit_log, Release Lock]
-    J -->|Yes| L[Recompute current draft SHA-256 content hash]
-    L --> M{Hash matches approvals.approved_content_hash?}
-    M -->|No| N[Abort send: Content altered after approval, Release Lock]
-    M -->|Yes| O[Insert send_attempts record: status='pending', generate idempotency_key]
-    O --> P[COMMIT Database Transaction]
-    P --> Q[Update send_attempts status='sending']
-    Q --> R{Dry-Run Mode Active?}
-    R -->|Yes| S[Simulate Delivery: update send_attempts status='sent', dry_run=1]
-    R -->|No| T[Dispatch email via Zoho SMTP TLS 587]
-    T --> U{SMTP Response?}
-    U -->|250 OK Accepted| V[Update send_attempts status='sent', record Message-ID]
-    U -->|Definitive Rejection 5xx| W[Update send_attempts status='failed', record error]
-    U -->|Connection Dropped / Timeout| X[Update send_attempts status='unknown', flag for manual reconciliation]
-    V --> Y[Insert outreach_events record & increment daily counter]
-    Y --> Z[Insert followup_schedules for Days 3, 7, 14 & Release Lock]
-    S --> Y
-    W --> AA[Release Lock]
-    X --> AA
+    J -->|Yes| L[Phase 1A: Insert send_attempts 'pending' dispatch_started=0, pure 64-char SHA-256 key, lease_token & COMMIT]
+    L --> M[Validate provider config & EmailMessage headers]
+    M --> N{Pre-Dispatch Valid?}
+    N -->|No| O[Mark 'failed' dispatch_started=0, release quota slot]
+    N -->|Yes| P[Phase 1B: Commit 'sending', dispatch_started=1]
+    P --> Q{Dry-Run Mode Active?}
+    Q -->|Yes| R[DryRunEmailProvider simulation: 'accepted', dry_run=1, zero outreach_events, thread unchanged]
+    Q -->|No| S[Invoke configured EmailDeliveryProvider - live disabled by default, no Zoho Free SMTP in Stage 5]
+    S --> T{Provider DeliveryResult?}
+    T -->|accepted| U[Phase 2 CAS: 'accepted', insert live outreach_events, initial thread -> 'sent']
+    T -->|PermanentDeliveryError| V[Phase 2 CAS: 'failed' dispatch_started=1, slot retained, initial thread -> 'approved']
+    T -->|Indeterminate / Timeout / Expired Lease| W[Phase 2 CAS: 'unknown', HTTP 409, require manual reconciliation]
 ```
 
 ---
@@ -318,9 +310,9 @@ Windows 11 Laptop
 |----------|--------|-----------|
 | Local UI Architecture | FastAPI + Jinja2 Server-Rendered HTML | Eliminates node_modules, build chains, and SPA complexity while delivering a full management UI in Stage 1. |
 | Persistence Engine | SQLite + WAL mode | Zero infrastructure cost, instant backups, handles single-user volume easily, zero network latency. |
-| Approval Content Integrity | SHA-256 approved_content_hash | Mathematically guarantees that the message sent is bit-for-bit identical to what the user reviewed. |
-| Delivery Reliability | Multi-step persistent `send_attempts` lifecycle | Eliminates duplicate sends on process crashes; SMTP and SQLite cannot form a 2-phase commit, so lifecycle staging isolates failures. |
-| Concurrency Control & Quota Coordination | SQLite Transactions & Constraints (Authoritative) + In-Process Mutex (Auxiliary) | Authoritative protection across multiple processes and restarts via SQLite `BEGIN IMMEDIATE` transactions and unique constraints; in-memory lock is only a secondary process-level helper. |
+| Approval Content Integrity | 6-part SHA-256 `approved_content_hash` + snapshots | Mathematically binds locked email ID, address, subject, normalized body, draft ID, and version while preserving approval history (`Draft.approvals`). |
+| Delivery Reliability | Two-phase `send_attempts` lifecycle + lease CAS | Eliminates duplicate sends and quota drift across crashes; `dispatch_started` isolates pre-dispatch from post-dispatch outcomes; dry-run stays isolated. |
+| Concurrency Control & Quota Coordination | SQLite `BEGIN IMMEDIATE` + `busy_timeout=5000` + partial unique indexes | Authoritative protection across processes and restarts with bounded lock-contention handling; per-thread mutex is strictly auxiliary. |
 | Deduplication Strategy | Normalized LinkedIn URL $\rightarrow$ Email $\rightarrow$ Name+Company Flag | Deterministic matching without accidentally conflating distinct individuals who share identical names. |
 | Third-Party Overlay Extraction | Conditional DOM Reading + Essential Manual Paste Fallback | Inspection of third-party overlays (ContactOut, Apollo) is strictly conditional and best-effort due to closed shadow roots; manual paste fallback is essential and mandatory. |
 | Scheduler State | SQLite `followup_schedules` authoritative | Survives laptop sleeps, restarts, and crashes; APScheduler merely polls the persistent schedule. |
