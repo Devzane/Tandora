@@ -179,8 +179,8 @@ PRAGMA journal_mode = WAL;
 |--------|------|-------------|-------------|
 | `id` | INTEGER | PK, AUTOINCREMENT | Internal primary key |
 | `email_address_id` | INTEGER | FK $\rightarrow$ email_addresses.id, NOT NULL | Verified address |
-| `status` | TEXT | NOT NULL | `safe`, `catch-all`, `invalid`, `unknown`, `role_account`, `disposable` |
-| `catch_all_approved` | INTEGER | NOT NULL, DEFAULT 0 | 1 = Explicit manual approval granted by user |
+| `status` | TEXT | NOT NULL | `safe`, `catch-all`, `role_account`, `invalid`, `unknown`, `disposable`, `spamtrap`, `disabled`, `inbox_full` |
+| `catch_all_approved` | INTEGER | NOT NULL, DEFAULT 0 | 1 = Approved (`catch-all` automatically approved upon verification per Stage 3 policy) |
 | `catch_all_approved_at` | DATETIME | | Timestamp of catch-all approval |
 | `reoon_response` | TEXT | | Raw JSON response payload from Reoon API |
 | `credits_used` | INTEGER | NOT NULL, DEFAULT 1 | Reoon API credits consumed |
@@ -292,16 +292,28 @@ PRAGMA journal_mode = WAL;
 | Column | Type | Constraints | Description |
 |--------|------|-------------|-------------|
 | `id` | INTEGER | PK, AUTOINCREMENT | Internal primary key |
-| `draft_id` | INTEGER | FK $\rightarrow$ drafts.id, NOT NULL, UNIQUE | Approved draft version |
-| `outreach_thread_id` | INTEGER | FK $\rightarrow$ outreach_threads.id, NOT NULL | Associated outreach thread |
-| `approved_content_hash` | TEXT | NOT NULL | SHA-256 hash of recipient + subject + body + draft_id + version |
-| `recipient_address` | TEXT | NOT NULL | Recipient address at time of approval |
+| `draft_id` | INTEGER | FK $\rightarrow$ drafts.id (CASCADE), NOT NULL | Approved draft version (historical rows preserved) |
+| `outreach_thread_id` | INTEGER | FK $\rightarrow$ outreach_threads.id (CASCADE), NOT NULL | Associated outreach thread |
+| `selected_email_address_id` | INTEGER | FK $\rightarrow$ email_addresses.id (RESTRICT), NOT NULL | Locked recipient email primary key at approval time |
+| `draft_type` | TEXT | NOT NULL | `initial` or `followup` |
+| `followup_number` | INTEGER | | `1`, `2`, `3`, or `NULL` (initial) |
+| `status` | TEXT | NOT NULL, DEFAULT 'active' | `active`, `revoked`, or `invalidated` |
+| `approved_content_hash` | TEXT | NOT NULL | 6-part SHA-256 hash binding recipient ID, address, subject, normalized body, draft_id, and version |
+| `recipient_address` | TEXT | NOT NULL | Normalized recipient address at time of approval |
 | `subject_snapshot` | TEXT | NOT NULL | Exact subject approved |
 | `body_snapshot` | TEXT | NOT NULL | Exact body approved |
-| `approved_at` | DATETIME | NOT NULL | Timestamp of approval |
+| `approved_at` | DATETIME | NOT NULL | UTC-naive timestamp of approval |
+| `invalidated_at` | DATETIME | | UTC-naive timestamp of revocation or invalidation |
+| `invalidation_reason` | TEXT | | Reason for revocation or invalidation |
 | `notes` | TEXT | | Optional reviewer notes |
 
-**Rule**: If a draft is edited or regenerated, a new draft version is created. The old approval references the prior version and is invalid for the new draft version.
+**Indexes & Partial Constraints**:
+- `uq_approvals_active_draft`: `UNIQUE (draft_id) WHERE status = 'active'`
+- `uq_approvals_active_initial`: `UNIQUE (outreach_thread_id, draft_type) WHERE draft_type = 'initial' AND status = 'active'`
+- `uq_approvals_active_followup`: `UNIQUE (outreach_thread_id, draft_type, followup_number) WHERE draft_type = 'followup' AND status = 'active'`
+- `ix_approvals_thread_status`: `(outreach_thread_id, status)`
+
+**Rule**: Historical approvals are preserved (`revoked` / `invalidated`), never overwritten or deleted. Editing or regenerating a draft creates a new version (`vN+1`) and marks prior active approvals in that sequence `'invalidated'`.
 
 ---
 
@@ -310,43 +322,58 @@ PRAGMA journal_mode = WAL;
 | Column | Type | Constraints | Description |
 |--------|------|-------------|-------------|
 | `id` | INTEGER | PK, AUTOINCREMENT | Internal primary key |
-| `outreach_thread_id` | INTEGER | FK $\rightarrow$ outreach_threads.id, NOT NULL | Outreach thread reference |
-| `draft_id` | INTEGER | FK $\rightarrow$ drafts.id, NOT NULL | Approved draft version |
-| `approval_id` | INTEGER | FK $\rightarrow$ approvals.id, NOT NULL | Approval record reference |
-| `idempotency_key` | TEXT | UNIQUE, NOT NULL | Unique hash/UUID to prevent duplicate execution |
-| `status` | TEXT | NOT NULL, DEFAULT 'pending' | `pending`, `sending`, `sent`, `failed`, `unknown` |
-| `attempt_number` | INTEGER | NOT NULL, DEFAULT 1 | Attempt counter |
-| `recipient_address` | TEXT | NOT NULL | Destination email address |
-| `message_id` | TEXT | | SMTP Message-ID if accepted |
-| `error_message` | TEXT | | Error details if failed or unknown |
-| `smtp_response` | TEXT | | Raw response from SMTP server |
-| `dry_run` | INTEGER | NOT NULL, DEFAULT 0 | 1 = Simulated dispatch (dry-run mode) |
-| `created_at` | DATETIME | NOT NULL, DEFAULT now | Record insertion timestamp |
-| `started_at` | DATETIME | | Timestamp SMTP socket was opened |
-| `completed_at` | DATETIME | | Timestamp final status was recorded |
+| `outreach_thread_id` | INTEGER | FK $\rightarrow$ outreach_threads.id (CASCADE), NOT NULL | Outreach thread reference |
+| `draft_id` | INTEGER | FK $\rightarrow$ drafts.id (CASCADE), NOT NULL | Approved draft version |
+| `approval_id` | INTEGER | FK $\rightarrow$ approvals.id (CASCADE), NOT NULL | Approval record reference |
+| `idempotency_key` | TEXT(64) | UNIQUE, NOT NULL | Pure 64-char SHA-256 hex digest preventing duplicate execution |
+| `client_idempotency_key` | TEXT(128) | | Optional client-supplied `Idempotency-Key` (unique per thread when present) |
+| `draft_type` | TEXT | NOT NULL | `initial` or `followup` |
+| `followup_number` | INTEGER | | `1`, `2`, `3`, or `NULL` |
+| `request_fingerprint` | TEXT(64) | NOT NULL | SHA-256 fingerprint of request parameters |
+| `provider` | TEXT | NOT NULL | `'dry_run'` or configured delivery provider name |
+| `status` | TEXT | NOT NULL, DEFAULT 'pending' | `pending`, `sending`, `accepted`, `failed`, `unknown` |
+| `delivery_outcome` | TEXT | | `NULL` while `pending`/`sending`; terminal `'accepted'`, `'failed'`, or `'unknown'` |
+| `dispatch_started` | INTEGER | NOT NULL, DEFAULT 0 | `0` pre-dispatch; `1` committed immediately before external provider dispatch |
+| `attempt_number` | INTEGER | NOT NULL, DEFAULT 1 | Attempt counter scoped by `(outreach_thread_id, draft_id)` |
+| `recipient_address` | TEXT | NOT NULL | Normalized destination email address |
+| `message_id` | TEXT | | Provider/simulated Message-ID if accepted |
+| `error_type` | TEXT | | Error classification on failure or indeterminate state |
+| `error_message` | TEXT | | Sanitized error details if failed or unknown |
+| `smtp_response` | TEXT | | Sanitized response from delivery provider |
+| `dry_run` | INTEGER | NOT NULL, DEFAULT 0 | `1` = Simulated dispatch (dry-run mode), `0` = Live |
+| `created_at` | DATETIME | NOT NULL | UTC-naive record insertion timestamp |
+| `started_at` | DATETIME | | UTC-naive timestamp provider dispatch started (`dispatch_started = 1`) |
+| `completed_at` | DATETIME | | UTC-naive timestamp terminal status was recorded |
+| `reconciled_at` | DATETIME | | UTC-naive timestamp operator reconciled an `unknown` attempt |
+| `reconciled_outcome` | TEXT | | `'accepted'` or `'failed'` |
+| `reconciliation_notes` | TEXT | | Operator reconciliation notes |
+| `lease_expires_at` | DATETIME | | UTC-naive lease expiration timestamp for stale recovery |
+| `lease_token` | TEXT(36) | | UUID lease token for CAS worker fencing |
 
-**Indexes**: `idx_send_attempts_idempotency`, `idx_send_attempts_thread_id`, `idx_send_attempts_status`
+**Indexes & Constraints**: `ix_send_attempts_idempotency_key`, `uq_send_attempts_thread_client_key`, `uq_send_attempts_thread_draft_attempt`, `uq_send_attempts_live_initial`, `uq_send_attempts_live_followup`, `uq_send_attempts_dryrun_inflight_initial`, `uq_send_attempts_dryrun_inflight_followup`, `ix_send_attempts_inflight_lease`, `ix_send_attempts_quota_lookup`.
 
 ---
 
-### 3.15 `outreach_events`
+### 3.15 `outreach_events` (Live Accepted Outreach Only)
 
 | Column | Type | Constraints | Description |
 |--------|------|-------------|-------------|
 | `id` | INTEGER | PK, AUTOINCREMENT | Internal primary key |
-| `outreach_thread_id` | INTEGER | FK $\rightarrow$ outreach_threads.id, NOT NULL | Outreach thread reference |
-| `draft_id` | INTEGER | FK $\rightarrow$ drafts.id, NOT NULL | Sent draft version |
-| `approval_id` | INTEGER | FK $\rightarrow$ approvals.id, NOT NULL | Validated approval reference |
-| `send_attempt_id` | INTEGER | FK $\rightarrow$ send_attempts.id, NOT NULL | Completed send attempt |
+| `outreach_thread_id` | INTEGER | FK $\rightarrow$ outreach_threads.id (CASCADE), NOT NULL | Outreach thread reference |
+| `draft_id` | INTEGER | FK $\rightarrow$ drafts.id (CASCADE), NOT NULL | Sent draft version |
+| `approval_id` | INTEGER | FK $\rightarrow$ approvals.id (CASCADE), NOT NULL | Validated approval reference |
+| `send_attempt_id` | INTEGER | FK $\rightarrow$ send_attempts.id (CASCADE), NOT NULL, UNIQUE | Completed live send attempt |
 | `event_type` | TEXT | NOT NULL | `initial` or `followup` |
-| `followup_number` | INTEGER | | 1, 2, or 3 |
-| `sent_at` | DATETIME | NOT NULL | Successful dispatch timestamp |
-| `message_id` | TEXT | UNIQUE | SMTP Message-ID header value |
+| `followup_number` | INTEGER | | `1`, `2`, or `3` |
+| `provider` | TEXT | NOT NULL | Configured live delivery provider name |
+| `delivery_outcome` | TEXT | NOT NULL, DEFAULT 'accepted' | Provider acceptance status (not guaranteed inbox delivery) |
+| `sent_at` | DATETIME | NOT NULL | UTC-naive timestamp of live acceptance (no `created_at` column) |
+| `message_id` | TEXT | UNIQUE | Provider Message-ID header value |
 | `recipient_address` | TEXT | NOT NULL | Sent destination address |
-| `smtp_response` | TEXT | | Server response code |
-| `dry_run` | INTEGER | NOT NULL, DEFAULT 0 | 1 = Dispatched in dry-run mode |
+| `smtp_response` | TEXT | | Sanitized server response code |
+| `dry_run` | INTEGER | NOT NULL, DEFAULT 0, CHECK (`dry_run = 0`) | Strictly `0` (dry-run events are prohibited) |
 
-**Indexes**: `idx_outreach_events_thread_id`, `idx_outreach_events_message_id`, `idx_outreach_events_sent_at`
+**Indexes & Constraints**: `uq_outreach_events_send_attempt`, `uq_outreach_events_initial`, `uq_outreach_events_followup`, `ix_outreach_events_outreach_thread_id`, `ix_outreach_events_message_id`, `ix_outreach_events_sent_at`.
 
 ---
 
@@ -443,8 +470,8 @@ PRAGMA journal_mode = WAL;
 
 **Standard Keys**:
 - `sending_paused`: `'false'` (or `'true'`)
-- `daily_sending_limit`: `'20'`
-- `dry_run`: `'true'` (default until live sending is explicitly enabled)
+- `daily_sending_limit`: `'20'` (validated integer `1..20`, hard ceiling `20`)
+- `dry_run`: `'true'` (default; live sending also requires `ALLOW_LIVE_SENDING=true`)
 - `llm_provider`: `'gemini'` (or `'ollama'`)
 - `reoon_cache_days`: `'30'`
 - `imap_poll_interval_minutes`: `'15'`
@@ -476,7 +503,7 @@ erDiagram
     email_addresses ||--o{ outreach_threads : "selected_for"
     
     outreach_threads ||--o{ drafts : "contains"
-    drafts ||--o| approvals : "approved_by"
+    drafts ||--o{ approvals : "approved_by"
     
     outreach_threads ||--o{ send_attempts : "attempts"
     drafts ||--o{ send_attempts : "dispatches"
@@ -513,13 +540,15 @@ erDiagram
 - Never combine or concatenate multiple email addresses into a single text column.
 
 ### 5.3 Approval Integrity & Hash Matching
-- Approvals record `approved_content_hash = SHA256(recipient + "\n" + subject + "\n" + body + "\n" + draft_id + "\n" + version)`.
-- Immediately before sending, the delivery engine recalculates this hash. Any alteration between approval and send aborts the send attempt.
-- Editing a draft creates a new version (`is_edited = 1`), leaving prior approvals invalid for the new version.
+- Approvals record `approved_content_hash = SHA256(str(selected_email_address_id) + "\n" + address.strip().lower() + "\n" + subject.strip() + "\n" + normalize_newlines(body).strip() + "\n" + str(draft_id) + "\n" + str(version))`.
+- Immediately before sending, the delivery engine verifies active approval status, exact snapshot equality (`subject_snapshot == draft.subject` and `body_snapshot == draft.body`), latest version in sequence, recipient binding, and the recalculated 6-part SHA-256 hash. Any mismatch aborts the send attempt.
+- Historical approvals (`revoked`, `invalidated`) are preserved; editing or regenerating a draft creates a new version (`vN+1`) and marks prior active approvals in that sequence `'invalidated'`.
 
 ### 5.4 Send Attempt Idempotency
-- Every send attempt generates a deterministic `idempotency_key = SHA256(thread_id + "_" + draft_id + "_" + approval_id + "_" + attempt_number)`.
-- The database enforces a `UNIQUE` constraint on `send_attempts.idempotency_key`.
+- Every send attempt stores a pure 64-character SHA-256 hexadecimal `idempotency_key`:
+  - Client-provided key: `SHA256(f"client:{thread_id}:{client_idempotency_key}")`
+  - Auto-generated key: `SHA256(f"auto:{thread_id}:{draft_id}:{approval_id}:{attempt_number}:{uuid4()}")`
+- The database enforces a `UNIQUE` constraint on `send_attempts.idempotency_key`, thread-scoped uniqueness on `client_idempotency_key`, and sequence-scoped partial unique indexes partitioned by `dry_run`.
 
 ### 5.5 Multi-Level Suppression
 - **Contact-level**: `contacts.suppressed = 1`. Blocks all outreach across all opportunities.
@@ -528,9 +557,9 @@ erDiagram
 - Suppressing an entity immediately updates all associated pending `followup_schedules` to `status = 'cancelled'`.
 
 ### 5.6 Authoritative Transactional Concurrency Coordination
-SQLite-backed transactional coordination and database constraints serve as the authoritative coordination layer across multiple processes, workers, and application restarts:
-1. **Daily Sending Quota**: Enforced by checking `COUNT(*)` of `send_attempts` where `status IN ('sent', 'sending')` for the current UTC date inside an immediate transaction (`BEGIN IMMEDIATE`) before persisting a `pending` attempt.
-2. **Duplicate Send Prevention**: Enforced authoritatively by the `UNIQUE(idempotency_key)` database constraint on `send_attempts`. Any duplicate send attempt raises an `IntegrityError` at the database level and is aborted.
+SQLite-backed transactional coordination (`PRAGMA busy_timeout=5000;` + `BEGIN IMMEDIATE`) and database constraints serve as the authoritative coordination layer across multiple processes, workers, and application restarts:
+1. **Daily Sending Quota**: Enforced inside `BEGIN IMMEDIATE` separately per `dry_run` (`0` vs `1`) by counting `send_attempts` for the current UTC calendar day where `status IN ('pending', 'sending', 'accepted', 'unknown') OR (status = 'failed' AND dispatch_started = 1 AND reconciled_at IS NULL)`, capped against `daily_sending_limit` (`1..20`, default `20`).
+2. **Duplicate Send Prevention**: Enforced authoritatively by `UNIQUE(idempotency_key)`, `uq_send_attempts_thread_client_key`, `uq_send_attempts_live_*`, `uq_send_attempts_dryrun_inflight_*`, and `uq_outreach_events_*`.
 3. **Concurrent Follow-Up Execution**: Enforced by atomic status transitions on `followup_schedules`:
    ```sql
    UPDATE followup_schedules
@@ -538,4 +567,4 @@ SQLite-backed transactional coordination and database constraints serve as the a
    WHERE id = :schedule_id AND status = 'scheduled';
    ```
    Only the process or worker that successfully updates 1 row claims the execution rights.
-4. **Auxiliary In-Process Lock**: An in-memory mutex (`threading.Lock`) acts as a secondary optimization to reduce SQLite busy handler contention in a single process, but database transactions and constraints remain the authoritative enforcement mechanism.
+4. **Auxiliary In-Process Lock & Contention Handling**: An in-memory per-thread mutex (`_draft_lock_registry.lock(thread_id)`) reduces single-process SQLite contention without being held across external provider calls; bounded lock-contention handling raises clear retryable errors on pre-dispatch reservation failures without ever invoking the delivery provider.
