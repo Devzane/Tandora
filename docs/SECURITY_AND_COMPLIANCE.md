@@ -13,10 +13,14 @@
 |----------|---------|----------------|
 | `EXTENSION_API_SECRET` | Shared secret header (`X-Extension-Secret`) for Chrome Extension | Core Local Security |
 | `DATABASE_PATH` | Path to SQLite database file (default: `./data/tandora.db`) | Local Storage |
-| `DRY_RUN` | Enable simulated delivery mode without real SMTP dispatch (default: `true`) | Delivery Safeguard |
+| `DRY_RUN` | Enable simulated delivery mode without live transport (default: `true`) | Delivery Safeguard |
+| `ALLOW_LIVE_SENDING` | Explicit opt-in gate required alongside `DRY_RUN=false` (default: `false`) | Delivery Safeguard |
+| `EMAIL_PROVIDER` | Configured email delivery provider identifier (default: `dry_run`) | Delivery Safeguard |
+| `DELIVERY_TIMEOUT_SECONDS` | Per-attempt delivery timeout in seconds (default: `30.0`) | Delivery Safeguard |
+| `SEND_ATTEMPT_LEASE_SECONDS` | Optional lease duration > `DELIVERY_TIMEOUT_SECONDS` (default: +`30.0s`) | Delivery Safeguard |
 | `GEMINI_API_KEY` | Gemini API key for AI draft generation | Integration |
 | `REOON_API_KEY` | Reoon Email Verifier API key | Integration |
-| `ZOHO_SMTP_USERNAME` | Zoho Mail sender email address | Integration |
+| `ZOHO_SMTP_USERNAME` | Zoho Mail sender email address (Stage 6+; Zoho Free SMTP unsupported in Stage 5) | Integration |
 | `ZOHO_SMTP_PASSWORD` | Zoho Mail application-specific password | Integration |
 | `ZOHO_IMAP_USERNAME` | Zoho Mail inbox monitoring address | Integration |
 | `ZOHO_IMAP_PASSWORD` | Zoho Mail IMAP application-specific password | Integration |
@@ -62,68 +66,66 @@ The application boots cleanly without requiring all external service credentials
 
 ## 4. Approval Integrity & Content Hashing
 
-### 4.1 SHA-256 Approval Content Hash
-To guarantee that the exact text approved by the user is what gets transmitted, Tandora enforces cryptographic content hashing:
+### 4.1 6-Part SHA-256 Approval Content Hash
+To guarantee that the exact text and locked recipient approved by the user are what get transmitted, Tandora enforces cryptographic content hashing:
 
-$$\text{approved\_content\_hash} = \text{SHA256}(\text{recipient\_address} + \text{"\textbackslash n"} + \text{subject} + \text{"\textbackslash n"} + \text{body} + \text{"\textbackslash n"} + \text{str(draft\_id)} + \text{"\textbackslash n"} + \text{str(version)})$$
+$$\text{approved\_content\_hash} = \text{SHA256}\Big(\text{str(selected\_email\_address\_id)} + \text{"\textbackslash n"} + \text{address.strip().lower()} + \text{"\textbackslash n"} + \text{subject.strip()} + \text{"\textbackslash n"} + \text{normalize\_newlines(body).strip()} + \text{"\textbackslash n"} + \text{str(draft\_id)} + \text{"\textbackslash n"} + \text{str(version)}\Big)$$
 
-### 4.2 Pre-Send Hash Validation
+### 4.2 Pre-Send Hash & Snapshot Validation
 Immediately before dispatching an email:
-1. The delivery service recalculates the SHA-256 hash from the current draft content and selected recipient.
-2. It compares this value against `approvals.approved_content_hash`.
-3. If the hashes differ, sending is immediately aborted and flagged as an approval integrity failure.
+1. The delivery service verifies `approval.status == 'active'`, exact ownership (`draft_id`, `outreach_thread_id`, `selected_email_address_id`), exact recipient address match, latest version in sequence, and exact snapshot equality (`subject_snapshot == draft.subject` and `body_snapshot == draft.body`).
+2. It recalculates the 6-part SHA-256 hash from the current draft and selected recipient and compares against `approvals.approved_content_hash`.
+3. If any check fails, sending is immediately aborted, flagged as an approval integrity failure, and logged as `send_blocked`.
 
-### 4.3 Invalidation on Edit
-Any manual edit or regeneration of a draft automatically creates a new draft version (`is_edited = 1`, `version = N+1`). The approval record for the prior version is invalid for the new version, requiring explicit re-approval.
+### 4.3 Historical Preservation & Invalidation on Edit
+All approval records (`active`, `revoked`, `invalidated`) are preserved permanently. Any manual edit or regeneration of a draft creates a new version (`vN+1`) and atomically transitions prior `'active'` approvals in that sequence to `'invalidated'`, requiring fresh explicit approval.
 
 ---
 
 ## 5. Email Delivery Reliability & Persistent Send Attempts
 
 ### 5.1 Distributed Transaction Limitation
-SMTP and SQLite do not participate in a shared, two-phase distributed transaction. If the application crashes or network drops after SMTP accepts an email but before SQLite commits, a duplicate-delivery risk exists.
-
-To address this limitation, Tandora implements a multi-step persistent lifecycle state machine:
-$$\text{Pre-Send Checks} \rightarrow \text{Persist 'pending' Attempt} \rightarrow \text{Commit DB} \rightarrow \text{Transition 'sending'} \rightarrow \text{Dispatch SMTP} \rightarrow \text{Commit 'sent'/'failed'/'unknown'}$$
+External delivery providers and SQLite do not participate in a shared two-phase distributed transaction. To eliminate duplicate delivery and quota drift, Tandora implements a two-phase persistent lifecycle state machine:
+$$\text{Pre-Send Checks} \rightarrow \text{Phase 1A: Persist 'pending' (dispatch\_started=0)} \rightarrow \text{Phase 1B: Commit 'sending' (dispatch\_started=1)} \rightarrow \text{Invoke Provider} \rightarrow \text{Phase 2 CAS: 'accepted'/'failed'/'unknown'}$$
 
 ### 5.2 Send Attempt Lifecycle States
 
 | State | Definition | Next Action |
 |-------|------------|-------------|
-| `pending` | Pre-send checks passed; unique send-attempt committed to DB | Proceed to open SMTP socket |
-| `sending` | Socket opened; message transmitted to SMTP relay | Await SMTP 250 response |
-| `sent` | SMTP server confirmed receipt (`250 OK`); Message-ID recorded | Record `outreach_event`; schedule follow-ups |
-| `failed` | SMTP relay definitively rejected message (e.g. 5xx error) | Log error; quota not incremented; no resend |
-| `unknown` | Socket timed out or dropped mid-flight; delivery indeterminate | **NEVER auto-resend**; flag for manual user reconciliation |
+| `pending` | Pre-send checks passed; unique attempt and lease reserved (`dispatch_started = 0`, `delivery_outcome = NULL`) | Validate config/headers; transition to `sending` |
+| `sending` | `dispatch_started = 1` committed; external provider dispatch initiated (`delivery_outcome = NULL`) | Await provider `DeliveryResult` |
+| `accepted` | Provider confirmed relay acceptance (`delivery_outcome = 'accepted'`; does **not** prove inbox delivery) | If `dry_run = 0`, create `outreach_event` & transition initial thread to `'sent'` |
+| `failed` | Pre-dispatch error (`dispatch_started = 0`, quota released) or definitive provider rejection (`dispatch_started = 1`, quota retained) | Log sanitized error; explicit manual retry only |
+| `unknown` | Timeout, indeterminate error, or expired `sending` lease (`dispatch_started = 1`, quota retained) | **NEVER auto-resend**; block sends (`409`) until operator reconciliation (with duplicate-send risk warning) |
 
-### 5.3 Idempotency & Concurrency Coordination
-- **Authoritative Database Constraints**: Enforced by a database-level `UNIQUE` constraint on `send_attempts.idempotency_key` (`SHA256(thread_id + "_" + draft_id + "_" + approval_id + "_" + attempt_number)`). Duplicate requests are aborted at the database layer with `IntegrityError`.
-- **Authoritative Transactional Coordination**: Quota checks, send-attempt creation, and follow-up claims occur inside SQLite `BEGIN IMMEDIATE` transactions. This provides persistent protection across multiple processes, workers, and application restarts.
-- **Auxiliary In-Process Lock**: An in-memory `threading.Lock` operates in Python as a secondary optimization to minimize SQLite lock contention in a single process, but database constraints and transactions remain the authoritative safeguard.
+### 5.3 Idempotency, Provider Boundaries & Concurrency Coordination
+- **Pure 64-Char SHA-256 Idempotency Keys**: Enforced by `UNIQUE(send_attempts.idempotency_key)` using a pure 64-character hex SHA-256 digest (`client:{thread_id}:{key}` or `auto:{thread_id}:{draft_id}:{approval_id}:{attempt_number}:{uuid4()}`), plus `uq_send_attempts_thread_client_key` and sequence-scoped partial unique indexes.
+- **Authoritative Transactional Coordination**: Quota checks, reservation, and CAS updates run inside SQLite `BEGIN IMMEDIATE` transactions with `PRAGMA busy_timeout=5000` and bounded lock-contention handling (never dispatching to a provider after a transaction/reservation failure).
+- **Provider Policy**: Live sending requires `DRY_RUN=false` AND `ALLOW_LIVE_SENDING=true`. Zoho Free SMTP is unsupported for automated outreach and disabled in Stage 5; zero automatic provider fallback is permitted.
 
-### 5.4 Dry-Run Mode
-- Controlled by `DRY_RUN = true` (default in development and testing).
-- Simulates complete pre-send checks, approval hash verification, send-attempt state transitions, and follow-up scheduling without establishing external SMTP connections.
-- Requires explicit user configuration to switch to live sending.
+### 5.4 Dry-Run Isolation
+- Controlled by `DRY_RUN = true` (default).
+- Executes complete pre-send checks, 6-part hash verification, and `send_attempts` lifecycle with `dry_run = 1`, using a separate dry-run quota pool.
+- **Strict Isolation**: Dry-run attempts and dry-run reconciliations never mutate `outreach_threads.status` and never insert rows into `outreach_events` (enforced by `CHECK (dry_run = 0)`).
 
 ---
 
 ## 6. Safe Sending Controls (10 Mandatory Pre-Send Checks)
 
-Every outbound email dispatch must satisfy all 10 checks against persistent database records:
+Every outbound email dispatch must satisfy all 10 checks against persistent database records inside Phase 1A (`BEGIN IMMEDIATE`):
 
-1. ✅ **Exact Version Approval**: Valid `approvals` record exists referencing the exact current `draft_id`.
+1. ✅ **Exact Active Approval**: Active `approvals` record exists referencing exact `draft_id`, `outreach_thread_id`, and latest version in sequence.
 2. ✅ **Global Pause Disabled**: `app_config.sending_paused == 'false'`.
-3. ✅ **Daily Quota Available**: Today's sent count from `outreach_events` $< 20$ messages globally.
-4. ✅ **Contact Not Suppressed**: `contacts.suppressed == 0`.
-5. ✅ **Address Not Suppressed**: `email_addresses.suppressed == 0` and no hard bounce in `bounces`.
-6. ✅ **Verification Eligibility**: Selected email address status is `safe` or approved `catch-all`.
-7. ✅ **Catch-All Approval**: Explicit manual approval granted (`catch_all_approved == 1`) if status is `catch-all`.
-8. ✅ **No Duplicate Recipient**: No existing `outreach_events` record for this thread and event/followup type.
-9. ✅ **Thread Eligibility**: `outreach_threads.status` is active and not `suppressed`, `replied`, `bounced`, or `closed`.
-10. ✅ **Content Integrity**: Draft content SHA-256 hash matches `approvals.approved_content_hash`.
+3. ✅ **Dispatch-Aware Daily Quota Available**: Today's UTC count for active `dry_run` mode (`0` or `1`) is strictly below `daily_sending_limit` (`1..20`, default `20`).
+4. ✅ **Contact & Company Not Suppressed**: `contacts.suppressed == 0` and neither opportunity nor contact company has `suppressed == 1`.
+5. ✅ **Address Not Suppressed or Hard-Bounced**: `email_addresses.suppressed == 0` and zero hard `Bounce` rows (`lower(bounce_type) == 'hard'`).
+6. ✅ **Verification Eligibility (`is_address_usable()`)**: Latest verification status is `safe`, `catch-all`, or `role_account` and `expires_at > _utc_now_naive()` (technical API errors/timeouts are never treated as valid verification).
+7. ✅ **Recipient Binding**: `OutreachThread.selected_email_address_id` belongs to `thread.contact_id` and matches `approval.selected_email_address_id` and normalized `approval.recipient_address`.
+8. ✅ **No Duplicate / Active Sequence Dispatch**: Zero live `outreach_events` for the sequence, and zero conflicting `send_attempts` in the active mode (`pending`/`sending`/`accepted`/`unknown` for live; `pending`/`sending`/`unknown` for dry-run).
+9. ✅ **Thread Eligibility**: `outreach_threads.status` is eligible (`'approved'` for initial with active approval, `'sent'` for follow-up; not `'sending'`, `'suppressed'`, `'replied'`, `'bounced'`, or `'closed'`).
+10. ✅ **Content & Snapshot Integrity**: `subject_snapshot == draft.subject`, `body_snapshot == draft.body`, and recalculated 6-part SHA-256 hash matches `approvals.approved_content_hash`.
 
-If any check fails, dispatch is aborted, a `send_blocked` entry is recorded in `audit_log`, and the daily quota is not incremented.
+If any check fails, dispatch is aborted, a `send_blocked` entry is recorded in `audit_log`, and no provider dispatch occurs.
 
 ---
 
@@ -151,11 +153,11 @@ If any check fails, dispatch is aborted, a `send_blocked` entry is recorded in `
 - **Auto-Cancellation**: Suppressing an entity immediately cancels all associated pending `followup_schedules`.
 
 ### 7.5 SPF, DKIM & DMARC Deliverability Requirements
-Before switching `DRY_RUN = false` for live Zoho sending, the user must ensure their custom domain is configured with:
-- **SPF**: Valid TXT record including `v=spf1 include:zoho.com ~all`.
-- **DKIM**: Valid domain key TXT record configured in Zoho Mail admin.
+Stage 5 ships with `DRY_RUN = true` and `ALLOW_LIVE_SENDING = false`, and explicitly rejects Zoho Free SMTP for automated outreach. Before any future compliant live provider is enabled (`DRY_RUN = false`, `ALLOW_LIVE_SENDING = true`), the user must ensure their custom domain is configured with:
+- **SPF**: Valid TXT record authorizing the compliant sending provider.
+- **DKIM**: Valid domain key TXT record configured with the provider.
 - **DMARC**: Policy TXT record (e.g. `v=DMARC1; p=none; ...`) to protect domain reputation.
-- The 20-message daily limit is Tandora's internal safety cap to protect domain warm-up and account standing.
+- The `1..20` daily sending limit (default `20`) is Tandora's internal safety cap to protect domain warm-up and account standing.
 
 ---
 
@@ -163,9 +165,10 @@ Before switching `DRY_RUN = false` for live Zoho sending, the user must ensure t
 
 | Failure Mode | Detection | System Action |
 |--------------|-----------|---------------|
-| SMTP 5xx Permanent Failure | SMTP response code | Mark send attempt `failed`; log error; do not increment quota; do not retry automatically |
-| SMTP Connection Timeout | Socket timeout exception | Mark send attempt `unknown`; flag in UI for manual review; never auto-resend |
+| Pre-Dispatch Validation / Lock Failure | Config/header check or SQLite lock contention (`dispatch_started = 0`) | Mark `pending` attempt `failed` (or abort pre-reservation); release quota slot; never invoke provider |
+| Provider Definitive Rejection | `PermanentDeliveryError` (`dispatch_started = 1`) | Mark attempt `failed`; retain consumed quota slot; allow explicit manual retry only |
+| Provider Timeout / Indeterminate Error | `IndeterminateDeliveryError`, timeout, or expired `sending` lease | Mark attempt `unknown`; retain quota slot; block sends (`409`) until operator reconciliation with duplicate-send warning |
 | IMAP Connection Failure | Poller connection exception | Log error in audit log; retry on next 15-minute polling cycle |
-| Reoon API Downtime | HTTP 5xx or connection error | Abort verification; return actionable error; address remains unverified |
+| Reoon API Downtime | HTTP 5xx or connection error | Abort verification; return actionable error; address remains unverified (never interpreted as valid) |
 | LLM API Outage | Gemini/Ollama HTTP error | Abort draft generation; return error to user; no draft version created |
-| Application Restart Mid-Queue | Startup recovery routine | Scans SQLite for overdue follow-ups, re-verifies 10 pre-send checks, resumes safely |
+| Application Restart Mid-Dispatch / Mid-Queue | Startup recovery routine | Recover expired `pending` $\rightarrow$ `failed` and expired `sending` $\rightarrow$ `unknown`; re-verify 10 pre-send checks for pending follow-ups |
