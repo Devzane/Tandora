@@ -8,6 +8,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 CHROME_EXTENSION_ID_PATTERN = re.compile(r"^[a-p]{32}$")
 DRAFT_GENERATION_LEASE_GRACE_SECONDS = 30.0
+SEND_ATTEMPT_LEASE_GRACE_SECONDS = 30.0
+MAX_DAILY_SENDING_LIMIT = 20
 
 
 class MissingCredentialError(RuntimeError):
@@ -27,6 +29,38 @@ class Settings(BaseSettings):
     chrome_extension_id: str = "doaipkncpfpmingeoanfpealbjojkmlp"
     daily_sending_limit: int = 20
     dry_run: bool = True
+    allow_live_sending: bool = False
+    email_provider: str = "dry_run"
+    delivery_timeout_seconds: float = Field(
+        default=30.0,
+        description="Timeout in seconds for a single outbound email delivery provider call.",
+    )
+    send_attempt_lease_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Lease duration in seconds before an abandoned 'pending' or 'sending' attempt "
+            "becomes eligible for stale recovery. Defaults to delivery_timeout_seconds + 30.0; "
+            "explicit values must be strictly greater than delivery_timeout_seconds."
+        ),
+    )
+
+    @field_validator("daily_sending_limit", mode="after")
+    @classmethod
+    def validate_daily_sending_limit(cls, v: int) -> int:
+        if v < 1 or v > MAX_DAILY_SENDING_LIMIT:
+            raise ValueError(
+                f"daily_sending_limit must be between 1 and {MAX_DAILY_SENDING_LIMIT} (got {v})."
+            )
+        return v
+
+    @field_validator("email_provider", mode="after")
+    @classmethod
+    def validate_email_provider(cls, v: str) -> str:
+        cleaned = (v or "").strip().lower()
+        if not cleaned:
+            raise ValueError("email_provider must not be empty.")
+        return cleaned
 
     @field_validator("chrome_extension_id", mode="after")
     @classmethod
@@ -71,7 +105,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_generation_timeouts(self) -> "Settings":
-        """Ensure configured draft-generation lease duration stays strictly above LLM phase timeout."""
+        """Ensure configured lease durations stay strictly above their respective operation timeouts."""
         if self.llm_timeout_seconds <= 0:
             raise ValueError(
                 f"llm_timeout_seconds must be positive (got {self.llm_timeout_seconds})."
@@ -85,6 +119,19 @@ class Settings(BaseSettings):
                 f"> llm_timeout_seconds ({self.llm_timeout_seconds}s) to provide a safety margin "
                 "beyond single-phase HTTPX timeouts."
             )
+        if self.delivery_timeout_seconds <= 0:
+            raise ValueError(
+                f"delivery_timeout_seconds must be positive (got {self.delivery_timeout_seconds})."
+            )
+        if (
+            self.send_attempt_lease_seconds is not None
+            and self.send_attempt_lease_seconds <= self.delivery_timeout_seconds
+        ):
+            raise ValueError(
+                f"send_attempt_lease_seconds ({self.send_attempt_lease_seconds}s) must be "
+                f"> delivery_timeout_seconds ({self.delivery_timeout_seconds}s) to provide a safety margin "
+                "beyond provider delivery timeouts."
+            )
         return self
 
     def effective_draft_generation_lease_seconds(self) -> float:
@@ -92,6 +139,12 @@ class Settings(BaseSettings):
         if self.draft_generation_lease_seconds is not None:
             return float(self.draft_generation_lease_seconds)
         return float(self.llm_timeout_seconds) + DRAFT_GENERATION_LEASE_GRACE_SECONDS
+
+    def effective_send_attempt_lease_seconds(self) -> float:
+        """Return active send-attempt lease safety margin in seconds (> delivery_timeout_seconds)."""
+        if self.send_attempt_lease_seconds is not None:
+            return float(self.send_attempt_lease_seconds)
+        return float(self.delivery_timeout_seconds) + SEND_ATTEMPT_LEASE_GRACE_SECONDS
 
     # Reoon Email Verification
     reoon_api_key: str | None = None
