@@ -3,23 +3,28 @@
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
-import multiprocessing
 import os
+import re
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
 import uuid
 
 from alembic import command
+from alembic.autogenerate import compare_metadata
 from alembic.config import Config
+from alembic.migration import MigrationContext
 from alembic.operations import BatchOperations
 import pytest
-from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy import MetaData, create_engine, event, inspect, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from app.config import Settings, get_settings
 from app.database import set_sqlite_pragmas, utc_now_naive
+from app.models import Base
 from app.models.approval import Approval
 from app.models.bounce import Bounce
 from app.models.company import Company
@@ -867,15 +872,62 @@ def test_alembic_stage5_downgrade_success_and_lossless_refusals(monkeypatch):
             command.upgrade(cfg, "head")
 
             # Clean roundtrip downgrade with 1 active approval preserves all rows & bounce FK
+            # and restores legacy 'sent' status for provider='legacy_unconfigured' attempts.
             command.downgrade(cfg, "c41d9e7a2b18")
             conn = sqlite3.connect(db_file)
             assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
             assert conn.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 1
             assert conn.execute("SELECT COUNT(*) FROM send_attempts").fetchone()[0] == 1
+            assert conn.execute(
+                "SELECT status, recipient_address, message_id, dry_run FROM send_attempts WHERE id = ?",
+                (ids["attempt_id"],),
+            ).fetchone() == ("sent", "alex@roundtrip.example", "<msg-r@local>", 0)
             assert conn.execute("SELECT COUNT(*) FROM outreach_events").fetchone()[0] == 1
             assert conn.execute(
                 "SELECT outreach_event_id FROM bounces WHERE id = ?", (ids["bounce_id"],)
             ).fetchone() == (ids["event_id"],)
+            conn.close()
+
+            # Re-upgrade to head and verify legacy 'sent' maps back cleanly to 'accepted'.
+            command.upgrade(cfg, "head")
+            conn = sqlite3.connect(db_file)
+            assert conn.execute(
+                "SELECT status, delivery_outcome, provider FROM send_attempts WHERE id = ?",
+                (ids["attempt_id"],),
+            ).fetchone() == ("accepted", "accepted", "legacy_unconfigured")
+            conn.close()
+
+            # Add a Stage 5 dry_run attempt (provider='dry_run') and verify clean downgrade leaves it 'accepted'
+            # while still restoring legacy_unconfigured attempt to 'sent'.
+            conn = sqlite3.connect(db_file)
+            conn.execute("PRAGMA foreign_keys=ON;")
+            thread_id, draft_id = conn.execute(
+                "SELECT outreach_thread_id, draft_id FROM approvals WHERE id = ?",
+                (ids["app_id"],),
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO send_attempts (outreach_thread_id, draft_id, approval_id, idempotency_key, "
+                "draft_type, followup_number, request_fingerprint, provider, status, delivery_outcome, "
+                "dispatch_started, attempt_number, recipient_address, dry_run, created_at, started_at, completed_at) "
+                "VALUES (?, ?, ?, ?, 'initial', NULL, ?, 'dry_run', 'accepted', 'accepted', 1, 2, 'alex@roundtrip.example', "
+                "1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                (thread_id, draft_id, ids["app_id"], _sha256_hex("dg-dryrun-keep"), _sha256_hex("fp-dryrun-keep")),
+            )
+            dryrun_keep_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.commit()
+            conn.close()
+
+            command.downgrade(cfg, "c41d9e7a2b18")
+            conn = sqlite3.connect(db_file)
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert conn.execute(
+                "SELECT status FROM send_attempts WHERE id = ?", (ids["attempt_id"],)
+            ).fetchone() == ("sent",)
+            assert conn.execute(
+                "SELECT status FROM send_attempts WHERE id = ?", (dryrun_keep_id,)
+            ).fetchone() == ("accepted",)
+            conn.execute("DELETE FROM send_attempts WHERE id = ?", (dryrun_keep_id,))
+            conn.commit()
             conn.close()
 
             # Re-upgrade to head and verify refusal on non-active status
@@ -1033,19 +1085,22 @@ def _reserve_pending_attempt_boundary(
         db.close()
 
 
-def _process_hold_write_lock(db_file: str, started_ev, release_ev) -> None:
-    """Child process holding an exclusive SQLite write lock until signaled."""
-    conn = sqlite3.connect(db_file, isolation_level=None)
-    try:
-        conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("UPDATE app_config SET value = value WHERE key = 'sending_paused'")
-        started_ev.set()
-        release_ev.wait(timeout=10.0)
-        conn.execute("COMMIT")
-    finally:
-        conn.close()
+_PROCESS_HOLD_WRITE_LOCK_SCRIPT = """
+import sqlite3
+import sys
+
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+try:
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("UPDATE app_config SET value = value WHERE key = 'sending_paused'")
+    print("LOCKED", flush=True)
+    sys.stdin.readline()
+    conn.execute("COMMIT")
+finally:
+    conn.close()
+"""
 
 
 def test_sqlite_lock_contention_independent_sessions_fail_closed(monkeypatch):
@@ -1157,13 +1212,19 @@ def test_sqlite_lock_contention_independent_processes(monkeypatch):
             thread_id, draft_id, app_id, addr = thread.id, draft.id, app_rec.id, email.address
             db.close()
 
-            ctx = multiprocessing.get_context("spawn")
-            started_ev = ctx.Event()
-            release_ev = ctx.Event()
-            proc = ctx.Process(target=_process_hold_write_lock, args=(db_file, started_ev, release_ev))
-            proc.start()
+            proc = subprocess.Popen(
+                [sys.executable, "-u", "-c", _PROCESS_HOLD_WRITE_LOCK_SCRIPT, db_file],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
             try:
-                assert started_ev.wait(timeout=5.0)
+                assert proc.stdout is not None
+                ready_line = proc.stdout.readline().strip()
+                if ready_line != "LOCKED":
+                    stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+                    raise AssertionError(f"Lock-holder process failed to signal LOCKED (got {ready_line!r}): {stderr_out}")
                 dispatched = False
                 with pytest.raises(RetryableReservationError, match="retry reservation"):
                     _reserve_pending_attempt_boundary(
@@ -1179,10 +1240,20 @@ def test_sqlite_lock_contention_independent_processes(monkeypatch):
                     dispatched = True
                 assert dispatched is False
             finally:
-                release_ev.set()
-                proc.join(timeout=5.0)
+                if proc.stdin is not None and not proc.stdin.closed:
+                    try:
+                        proc.stdin.write("RELEASE\n")
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=10.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
 
-            assert proc.exitcode == 0
+            assert proc.returncode == 0
 
             # Now default busy_timeout=5000 handles reservation cleanly after lock release
             reserved = _reserve_pending_attempt_boundary(
@@ -1198,3 +1269,494 @@ def test_sqlite_lock_contention_independent_processes(monkeypatch):
             assert reserved.dispatch_started == 0
         finally:
             engine.dispose()
+
+
+# --- E. Stage 5 Task 1 Review Regression Coverage (Migration Integrity, FKs & Schema Drift) ---
+
+
+def _normalize_sqlite_sql_clause(raw_sql) -> str | None:
+    """Normalize SQLite partial-index WHERE and CHECK clauses across formatting differences."""
+    if raw_sql is None:
+        return None
+    clause = str(raw_sql).strip()
+    while clause.startswith("(") and clause.endswith(")"):
+        depth = 0
+        balanced_outer = True
+        for ch in clause[:-1]:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            if depth == 0:
+                balanced_outer = False
+                break
+        if not balanced_outer:
+            break
+        clause = clause[1:-1].strip()
+    clause = re.sub(r"\s+", " ", clause)
+    return clause.replace('"', "")
+
+
+def _collect_schema_differences(orm_engine, mig_engine) -> list[str]:
+    """Compare ORM-created schema vs Alembic-migrated schema across tables, columns, indexes, checks, UCs, and FKs."""
+    orm_insp = inspect(orm_engine)
+    mig_insp = inspect(mig_engine)
+    diffs: list[str] = []
+
+    orm_tables = set(orm_insp.get_table_names())
+    mig_tables = set(mig_insp.get_table_names()) - {"alembic_version"}
+    if orm_tables != mig_tables:
+        diffs.append(
+            f"table set mismatch: only_in_orm={sorted(orm_tables - mig_tables)}, "
+            f"only_in_mig={sorted(mig_tables - orm_tables)}"
+        )
+
+    for table in sorted(orm_tables & mig_tables):
+        orm_cols = {
+            c["name"]: (str(c["type"]).upper(), bool(c["nullable"]), bool(c["primary_key"]), c.get("default"))
+            for c in orm_insp.get_columns(table)
+        }
+        mig_cols = {
+            c["name"]: (str(c["type"]).upper(), bool(c["nullable"]), bool(c["primary_key"]), c.get("default"))
+            for c in mig_insp.get_columns(table)
+        }
+        if orm_cols != mig_cols:
+            changed = {
+                k: (orm_cols.get(k), mig_cols.get(k))
+                for k in sorted(set(orm_cols) | set(mig_cols))
+                if orm_cols.get(k) != mig_cols.get(k)
+            }
+            diffs.append(f"columns[{table}]: {changed}")
+
+        orm_idxs = {
+            idx["name"]: (
+                tuple(idx["column_names"]),
+                bool(idx["unique"]),
+                _normalize_sqlite_sql_clause(idx.get("dialect_options", {}).get("sqlite_where")),
+            )
+            for idx in orm_insp.get_indexes(table)
+        }
+        mig_idxs = {
+            idx["name"]: (
+                tuple(idx["column_names"]),
+                bool(idx["unique"]),
+                _normalize_sqlite_sql_clause(idx.get("dialect_options", {}).get("sqlite_where")),
+            )
+            for idx in mig_insp.get_indexes(table)
+        }
+        if orm_idxs != mig_idxs:
+            diffs.append(f"indexes[{table}]: orm={orm_idxs} mig={mig_idxs}")
+
+        orm_checks = sorted(
+            (ck.get("name") or "", _normalize_sqlite_sql_clause(ck.get("sqltext")))
+            for ck in orm_insp.get_check_constraints(table)
+        )
+        mig_checks = sorted(
+            (ck.get("name") or "", _normalize_sqlite_sql_clause(ck.get("sqltext")))
+            for ck in mig_insp.get_check_constraints(table)
+        )
+        if orm_checks != mig_checks:
+            diffs.append(f"checks[{table}]: orm={orm_checks} mig={mig_checks}")
+
+        orm_ucs = sorted(
+            (uc.get("name") or "", tuple(uc["column_names"]))
+            for uc in orm_insp.get_unique_constraints(table)
+        )
+        mig_ucs = sorted(
+            (uc.get("name") or "", tuple(uc["column_names"]))
+            for uc in mig_insp.get_unique_constraints(table)
+        )
+        if orm_ucs != mig_ucs:
+            diffs.append(f"unique_constraints[{table}]: orm={orm_ucs} mig={mig_ucs}")
+
+        orm_fks = sorted(
+            (
+                fk["referred_table"],
+                tuple(fk["constrained_columns"]),
+                tuple(fk["referred_columns"]),
+                (fk.get("options") or {}).get("ondelete"),
+            )
+            for fk in orm_insp.get_foreign_keys(table)
+        )
+        mig_fks = sorted(
+            (
+                fk["referred_table"],
+                tuple(fk["constrained_columns"]),
+                tuple(fk["referred_columns"]),
+                (fk.get("options") or {}).get("ondelete"),
+            )
+            for fk in mig_insp.get_foreign_keys(table)
+        )
+        if orm_fks != mig_fks:
+            diffs.append(f"foreign_keys[{table}]: orm={orm_fks} mig={mig_fks}")
+
+    return diffs
+
+
+def test_orm_metadata_matches_alembic_head_schema(monkeypatch):
+    """ORM domain metadata and Alembic upgrade head produce equivalent schemas across all tables."""
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    # Exclude test-only ORM models (e.g. tests/test_health.py ParentItem/ChildItem) bound on shared Base.
+    domain_tables = [
+        mapper.local_table
+        for mapper in Base.registry.mappers
+        if mapper.class_.__module__.startswith("app.models.")
+    ]
+    assert domain_tables, "Expected ORM metadata under app.models.* to yield domain tables"
+    expected_tables = {tbl.name for tbl in domain_tables}
+    domain_metadata = MetaData()
+    for tbl in domain_tables:
+        tbl.to_metadata(domain_metadata)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        orm_db = os.path.join(tmpdir, "orm_schema.db")
+        mig_db = os.path.join(tmpdir, "mig_schema.db")
+
+        orm_engine = create_engine(f"sqlite:///{orm_db}", connect_args={"check_same_thread": False})
+        event.listen(orm_engine, "connect", set_sqlite_pragmas)
+        domain_metadata.create_all(orm_engine)
+
+        monkeypatch.setenv("DATABASE_PATH", mig_db)
+        get_settings.cache_clear()
+        cfg = _alembic_config(backend_dir)
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(backend_dir)
+            command.upgrade(cfg, "head")
+        finally:
+            os.chdir(orig_cwd)
+            get_settings.cache_clear()
+
+        mig_engine = create_engine(f"sqlite:///{mig_db}", connect_args={"check_same_thread": False})
+        event.listen(mig_engine, "connect", set_sqlite_pragmas)
+        try:
+            assert set(inspect(mig_engine).get_table_names()) - {"alembic_version"} == expected_tables
+            assert _collect_schema_differences(orm_engine, mig_engine) == []
+            with mig_engine.connect() as conn:
+                mc = MigrationContext.configure(conn)
+                assert compare_metadata(mc, domain_metadata) == []
+
+            # Prove comparator detects real schema drift if an index is dropped.
+            with mig_engine.begin() as conn:
+                conn.execute(text("DROP INDEX uq_approvals_active_draft"))
+            drift = _collect_schema_differences(orm_engine, mig_engine)
+            assert any("indexes[approvals]" in item and "uq_approvals_active_draft" in item for item in drift)
+        finally:
+            orm_engine.dispose()
+            mig_engine.dispose()
+
+
+def test_stage5_migration_foreign_keys_enabled_on_fresh_connection(monkeypatch):
+    """After migrating to head and closing migration connection, fresh engine connections enforce FKs automatically."""
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_file = os.path.join(tmpdir, "stage5_fk_fresh.db")
+        monkeypatch.setenv("DATABASE_PATH", db_file)
+        get_settings.cache_clear()
+        cfg = _alembic_config(backend_dir)
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(backend_dir)
+            command.upgrade(cfg, "c41d9e7a2b18")
+            ids = _seed_single_active_c41_database(db_file)
+            command.upgrade(cfg, "head")
+        finally:
+            os.chdir(orig_cwd)
+            get_settings.cache_clear()
+
+        # Open a fresh SQLite connection via Tandora's engine setup without manual PRAGMA foreign_keys=ON in test.
+        engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
+        event.listen(engine, "connect", set_sqlite_pragmas)
+        try:
+            with engine.connect() as conn:
+                assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+                assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
+
+                # Active FK enforcement must reject referencing a nonexistent draft_id.
+                app_row = conn.execute(
+                    text("SELECT outreach_thread_id, selected_email_address_id FROM approvals WHERE id = :id"),
+                    {"id": ids["app_id"]},
+                ).fetchone()
+                with pytest.raises(IntegrityError):
+                    conn.execute(
+                        text(
+                            "INSERT INTO approvals (draft_id, outreach_thread_id, selected_email_address_id, draft_type, "
+                            "followup_number, status, approved_content_hash, recipient_address, subject_snapshot, "
+                            "body_snapshot, approved_at) "
+                            "VALUES (999999, :tid, :eid, 'initial', NULL, 'active', :h, 'bad@example.com', 'S', 'B', CURRENT_TIMESTAMP)"
+                        ),
+                        {"tid": app_row[0], "eid": app_row[1], "h": _sha256_hex("orphan-fk")},
+                    )
+        finally:
+            engine.dispose()
+
+
+def test_alembic_stage5_approval_backfill_normalizes_matching_recipient(monkeypatch):
+    """Upgrade accepts case/whitespace differences between EmailAddress.address and approval.recipient_address."""
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_file = os.path.join(tmpdir, "stage5_app_match.db")
+        monkeypatch.setenv("DATABASE_PATH", db_file)
+        get_settings.cache_clear()
+        cfg = _alembic_config(backend_dir)
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(backend_dir)
+            command.upgrade(cfg, "c41d9e7a2b18")
+            ids = _seed_single_active_c41_database(db_file)
+            with closing(sqlite3.connect(db_file)) as conn:
+                conn.execute("PRAGMA foreign_keys=ON;")
+                email_id = conn.execute("SELECT id FROM email_addresses").fetchone()[0]
+                conn.execute(
+                    "UPDATE email_addresses SET address = '  Alex@RoundTrip.Example ' WHERE id = ?",
+                    (email_id,),
+                )
+                conn.execute(
+                    "UPDATE approvals SET recipient_address = 'ALEX@roundtrip.example  ' WHERE id = ?",
+                    (ids["app_id"],),
+                )
+                conn.commit()
+
+            command.upgrade(cfg, "head")
+
+            with closing(sqlite3.connect(db_file)) as conn:
+                row = conn.execute(
+                    "SELECT selected_email_address_id, recipient_address FROM approvals WHERE id = ?",
+                    (ids["app_id"],),
+                ).fetchone()
+                assert row == (email_id, "alex@roundtrip.example")
+                assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        finally:
+            os.chdir(orig_cwd)
+            get_settings.cache_clear()
+
+
+def test_alembic_stage5_approval_backfill_refuses_recipient_mismatch(monkeypatch):
+    """Upgrade fails safely identifying affected rows if thread selected email diverges from approval recipient."""
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_file = os.path.join(tmpdir, "stage5_app_mismatch.db")
+        monkeypatch.setenv("DATABASE_PATH", db_file)
+        get_settings.cache_clear()
+        cfg = _alembic_config(backend_dir)
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(backend_dir)
+            command.upgrade(cfg, "c41d9e7a2b18")
+            ids = _seed_single_active_c41_database(db_file)
+            with closing(sqlite3.connect(db_file)) as conn:
+                conn.execute("PRAGMA foreign_keys=ON;")
+                # Add another email on the same contact to verify migration does NOT guess or rebind silently.
+                contact_id = conn.execute("SELECT contact_id FROM email_addresses").fetchone()[0]
+                conn.execute(
+                    "INSERT INTO email_addresses (external_id, contact_id, address, is_primary, source, captured_at, suppressed, created_at, updated_at) "
+                    "VALUES ('em-alt', ?, 'old.approved@roundtrip.example', 0, 'manual', '2026-11-01 10:00:00', 0, '2026-11-01 10:00:00', '2026-11-01 10:00:00')",
+                    (contact_id,),
+                )
+                conn.execute(
+                    "UPDATE approvals SET recipient_address = 'old.approved@roundtrip.example' WHERE id = ?",
+                    (ids["app_id"],),
+                )
+                conn.commit()
+
+            with pytest.raises(
+                RuntimeError,
+                match=rf"approval_id={ids['app_id']}.*old\.approved@roundtrip\.example.*alex@roundtrip\.example",
+            ):
+                command.upgrade(cfg, "head")
+
+            with closing(sqlite3.connect(db_file)) as conn:
+                assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+                assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("c41d9e7a2b18",)
+                app_cols = {row[1] for row in conn.execute("PRAGMA table_info(approvals)").fetchall()}
+                assert "selected_email_address_id" not in app_cols
+                assert conn.execute(
+                    "SELECT recipient_address FROM approvals WHERE id = ?",
+                    (ids["app_id"],),
+                ).fetchone() == ("old.approved@roundtrip.example",)
+        finally:
+            os.chdir(orig_cwd)
+            get_settings.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "incompatible_case",
+    [
+        "pending_attempt",
+        "unknown_attempt",
+        "reconciled_attempt",
+        "failed_predispatch_attempt",
+        "stage5_provider_attempt",
+        "stage5_outreach_event",
+    ],
+)
+def test_alembic_stage5_downgrade_refuses_incompatible_send_attempts_and_events(monkeypatch, incompatible_case):
+    """Downgrade refuses lossy/Stage-5 send_attempts and outreach_events states before mutating schema."""
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_file = os.path.join(tmpdir, f"stage5_dg_{incompatible_case}.db")
+        monkeypatch.setenv("DATABASE_PATH", db_file)
+        get_settings.cache_clear()
+        cfg = _alembic_config(backend_dir)
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(backend_dir)
+            command.upgrade(cfg, "c41d9e7a2b18")
+            ids = _seed_single_active_c41_database(db_file)
+            command.upgrade(cfg, "head")
+
+            with closing(sqlite3.connect(db_file)) as conn:
+                conn.execute("PRAGMA foreign_keys=ON;")
+                row = conn.execute(
+                    "SELECT outreach_thread_id, draft_id FROM approvals WHERE id = ?",
+                    (ids["app_id"],),
+                ).fetchone()
+                thread_id, draft_id = row
+
+                if incompatible_case == "pending_attempt":
+                    conn.execute(
+                        "INSERT INTO send_attempts (outreach_thread_id, draft_id, approval_id, idempotency_key, "
+                        "draft_type, followup_number, request_fingerprint, provider, status, delivery_outcome, "
+                        "dispatch_started, attempt_number, recipient_address, dry_run, created_at, lease_token, lease_expires_at) "
+                        "VALUES (?, ?, ?, ?, 'initial', NULL, ?, 'smtp', 'pending', NULL, 0, 2, 'alex@roundtrip.example', "
+                        "1, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)",
+                        (thread_id, draft_id, ids["app_id"], _sha256_hex("dg-pending"), _sha256_hex("fp-pending"), str(uuid.uuid4())),
+                    )
+                elif incompatible_case == "unknown_attempt":
+                    conn.execute(
+                        "DELETE FROM outreach_events WHERE send_attempt_id = ?",
+                        (ids["attempt_id"],),
+                    )
+                    conn.execute(
+                        "UPDATE send_attempts SET status = 'unknown', delivery_outcome = 'unknown', dispatch_started = 1 WHERE id = ?",
+                        (ids["attempt_id"],),
+                    )
+                elif incompatible_case == "reconciled_attempt":
+                    conn.execute(
+                        "UPDATE send_attempts SET reconciled_at = CURRENT_TIMESTAMP, reconciled_outcome = 'accepted', "
+                        "reconciliation_notes = 'Verified in Sent folder' WHERE id = ?",
+                        (ids["attempt_id"],),
+                    )
+                elif incompatible_case == "failed_predispatch_attempt":
+                    conn.execute(
+                        "DELETE FROM outreach_events WHERE send_attempt_id = ?",
+                        (ids["attempt_id"],),
+                    )
+                    conn.execute(
+                        "UPDATE send_attempts SET status = 'failed', delivery_outcome = 'failed', dispatch_started = 0 WHERE id = ?",
+                        (ids["attempt_id"],),
+                    )
+                elif incompatible_case == "stage5_provider_attempt":
+                    conn.execute(
+                        "UPDATE send_attempts SET provider = 'smtp', client_idempotency_key = 'cli-key-1' WHERE id = ?",
+                        (ids["attempt_id"],),
+                    )
+                elif incompatible_case == "stage5_outreach_event":
+                    conn.execute(
+                        "UPDATE outreach_events SET provider = 'smtp' WHERE id = ?",
+                        (ids["event_id"],),
+                    )
+                conn.commit()
+
+            with pytest.raises(RuntimeError, match="Cannot downgrade Stage 5 schema"):
+                command.downgrade(cfg, "c41d9e7a2b18")
+
+            with closing(sqlite3.connect(db_file)) as conn:
+                assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+                assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("e1a7f3c9d052",)
+                sa_cols = {r[1] for r in conn.execute("PRAGMA table_info(send_attempts)").fetchall()}
+                oe_cols = {r[1] for r in conn.execute("PRAGMA table_info(outreach_events)").fetchall()}
+                assert {"lease_token", "dispatch_started", "delivery_outcome"}.issubset(sa_cols)
+                assert {"provider", "delivery_outcome"}.issubset(oe_cols)
+                if incompatible_case == "stage5_provider_attempt":
+                    assert conn.execute(
+                        "SELECT status, provider FROM send_attempts WHERE id = ?",
+                        (ids["attempt_id"],),
+                    ).fetchone() == ("accepted", "smtp")
+        finally:
+            os.chdir(orig_cwd)
+            get_settings.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "mismatch_mode",
+    ["selected_email_address_id", "recipient_address"],
+)
+def test_alembic_stage5_downgrade_refuses_mismatched_bound_approvals(monkeypatch, mismatch_mode):
+    """Downgrade refuses before mutating schema if approval binding diverges from thread selected email."""
+    backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_file = os.path.join(tmpdir, f"stage5_dg_app_mismatch_{mismatch_mode}.db")
+        monkeypatch.setenv("DATABASE_PATH", db_file)
+        get_settings.cache_clear()
+        cfg = _alembic_config(backend_dir)
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(backend_dir)
+            command.upgrade(cfg, "c41d9e7a2b18")
+            ids = _seed_single_active_c41_database(db_file)
+            command.upgrade(cfg, "head")
+
+            with closing(sqlite3.connect(db_file)) as conn:
+                conn.execute("PRAGMA foreign_keys=ON;")
+                contact_id, thread_email_id = conn.execute(
+                    "SELECT t.contact_id, t.selected_email_address_id "
+                    "FROM approvals a JOIN outreach_threads t ON t.id = a.outreach_thread_id "
+                    "WHERE a.id = ?",
+                    (ids["app_id"],),
+                ).fetchone()
+                if mismatch_mode == "selected_email_address_id":
+                    conn.execute(
+                        "INSERT INTO email_addresses (external_id, contact_id, address, is_primary, source, captured_at, suppressed, created_at, updated_at) "
+                        "VALUES ('em-alt-dg', ?, 'alt.dg@roundtrip.example', 0, 'manual', '2026-11-01 10:00:00', 0, '2026-11-01 10:00:00', '2026-11-01 10:00:00')",
+                        (contact_id,),
+                    )
+                    alt_email_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                    conn.execute(
+                        "UPDATE approvals SET selected_email_address_id = ? WHERE id = ?",
+                        (alt_email_id, ids["app_id"]),
+                    )
+                    expected_selected_id = alt_email_id
+                    expected_recipient = "alex@roundtrip.example"
+                else:
+                    conn.execute(
+                        "UPDATE approvals SET recipient_address = 'diverged@roundtrip.example' WHERE id = ?",
+                        (ids["app_id"],),
+                    )
+                    expected_selected_id = thread_email_id
+                    expected_recipient = "diverged@roundtrip.example"
+                conn.commit()
+
+            with pytest.raises(
+                RuntimeError,
+                match=rf"Cannot downgrade Stage 5 schema: approval selected_email_address_id binding.*approval_id\(s\) \[{ids['app_id']}\]",
+            ):
+                command.downgrade(cfg, "c41d9e7a2b18")
+
+            with closing(sqlite3.connect(db_file)) as conn:
+                assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+                assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("e1a7f3c9d052",)
+                app_cols = {r[1] for r in conn.execute("PRAGMA table_info(approvals)").fetchall()}
+                sa_cols = {r[1] for r in conn.execute("PRAGMA table_info(send_attempts)").fetchall()}
+                oe_cols = {r[1] for r in conn.execute("PRAGMA table_info(outreach_events)").fetchall()}
+                assert {"selected_email_address_id", "draft_type", "status"}.issubset(app_cols)
+                assert {"provider", "delivery_outcome", "lease_token"}.issubset(sa_cols)
+                assert {"provider", "delivery_outcome"}.issubset(oe_cols)
+                assert conn.execute(
+                    "SELECT selected_email_address_id, recipient_address, status FROM approvals WHERE id = ?",
+                    (ids["app_id"],),
+                ).fetchone() == (expected_selected_id, expected_recipient, "active")
+                assert conn.execute("SELECT COUNT(*) FROM send_attempts").fetchone()[0] == 1
+                assert conn.execute("SELECT COUNT(*) FROM outreach_events").fetchone()[0] == 1
+                assert conn.execute(
+                    "SELECT outreach_event_id FROM bounces WHERE id = ?",
+                    (ids["bounce_id"],),
+                ).fetchone() == (ids["event_id"],)
+        finally:
+            os.chdir(orig_cwd)
+            get_settings.cache_clear()
