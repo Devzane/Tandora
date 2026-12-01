@@ -48,7 +48,9 @@
 
 ## 3. Model, Relationship & Schema Changes
 
-All Stage 5 timestamps (`created_at`, `started_at`, `completed_at`, `approved_at`, `invalidated_at`, `reconciled_at`, `lease_expires_at`, `sent_at`) use **UTC-naive `datetime`** (`_utc_now_naive()` / `datetime.now(timezone.utc).replace(tzinfo=None)`) consistently for SQLite `DateTime` storage and comparisons.
+All Stage 5 timestamps (`created_at`, `started_at`, `completed_at`, `approved_at`, `invalidated_at`, `reconciled_at`, `lease_expires_at`, `sent_at`) use **UTC-naive `datetime`** (`app.database.utc_now_naive()` / `datetime.now(timezone.utc).replace(tzinfo=None)`) consistently for SQLite `DateTime` storage and comparisons.
+
+- **Cross-Table Timestamp Comparison Note (Legacy Stage 1–4 Tables)**: Earlier Stage 1–4 tables (`outreach_threads`, `drafts`, `bounces`, `app_config`, `audit_log`, etc.) retain `datetime.now(timezone.utc)` Python column defaults alongside SQLite `CURRENT_TIMESTAMP` trigger/migration values (stored as `YYYY-MM-DD HH:MM:SS` UTC-naive text). When reading `DateTime` columns back from SQLite, SQLAlchemy returns naive `datetime` objects (`tzinfo=None`). Comparing an aware `datetime` against a retrieved naive `datetime` in Python raises `TypeError`, and binding an aware `datetime` (with `+00:00` suffix) in raw SQL/SQLite lexical predicates can misorder boundary values around midnight. Therefore, Stage 5 queries and cross-table comparisons (such as daily quota windows and lease/staleness checks) MUST normalize all Python bounds and compared values to UTC-naive `datetime` (`utc_now_naive()`) rather than altering legacy Stage 1–4 column defaults in unrelated migrations.
 
 ### 3.1 `Draft` & `Approval` (`drafts`, `approvals`)
 
@@ -131,6 +133,11 @@ New Alembic revision revising `c41d9e7a2b18`:
 1. **Pre-Migration Data-Loss Guards (Before Disabling FKs or Altering Tables)**:
    - Verify `SELECT COUNT(*) FROM outreach_events WHERE dry_run != 0` equals `0`; if nonzero, raise `RuntimeError` rather than silently deleting or corrupting existing rows.
    - Verify every existing `approvals` row resolves a valid `outreach_threads.selected_email_address_id` and `drafts.draft_type` (fail with `RuntimeError` if unbackfillable).
+   - **Fail-Closed Approval Recipient Backfill Guard**: Pre-Stage-5 `approvals` rows stored `recipient_address` without `selected_email_address_id`, while `outreach_threads.selected_email_address_id` points to the thread's currently selected `email_addresses` row. If any existing approval's normalized `recipient_address` does not match the normalized `address` of `outreach_threads.selected_email_address_id` (`lower(trim(e.address)) != lower(trim(a.recipient_address))`), the migration **must refuse to proceed** with `RuntimeError`:
+     - **Why**: Binding an existing approval to a different email address ID than the recipient the human approved would violate approval integrity and mask recipient divergence.
+     - **No silent rebinding**: The migration must **never** guess or silently rebind an approval to a different `email_addresses` row (even if another matching address exists on the contact).
+     - **Actionable error & operator remediation**: The `RuntimeError` message includes all affected `approval_id`s (alongside `thread_id`, `selected_email_address_id`, recorded recipient, and thread-selected address); operators must explicitly reconcile the approved recipient and thread selection before retrying `upgrade()`.
+     - **Database preservation**: Because this check runs before disabling foreign keys or altering any table, the original database (`alembic_version`, schema, rows, and foreign-key integrity) remains completely intact after refusal.
 2. **Disable Foreign Keys Outside Transaction**:
    - Execute `with op.get_context().autocommit_block(): op.execute("PRAGMA foreign_keys=OFF")` **before** any batch rebuild transaction begins.
    - Keep `PRAGMA foreign_keys=OFF` active across **both** the `approvals` and `outreach_events` rebuilds so `send_attempts` (`ON DELETE CASCADE`), `outreach_events` (`ON DELETE CASCADE`), and `bounces.outreach_event_id` (`ON DELETE SET NULL`) remain intact.
@@ -153,9 +160,16 @@ New Alembic revision revising `c41d9e7a2b18`:
 1. **Pre-Downgrade Lossless Guards (Before Mutating Anything)**:
    - Refuse with `RuntimeError` if `SELECT draft_id FROM approvals GROUP BY draft_id HAVING COUNT(*) > 1` returns any rows (would violate `UNIQUE(draft_id)` or lose records).
    - Refuse with `RuntimeError` if `SELECT COUNT(*) FROM approvals WHERE status != 'active'` > `0` (dropping `status` would misrepresent historical `'revoked'` or `'invalidated'` approvals as active).
-   - Refuse with `RuntimeError` if any pre-Stage 4 incompatible `send_attempts`/`outreach_events` conflicts exist that would fail downgrade restoration.
-2. **FK-Safe Teardown**:
+   - Refuse with `RuntimeError` if any active approval's `selected_email_address_id` or normalized `recipient_address` cannot be reconstructed from `outreach_threads.selected_email_address_id` (`approvals.selected_email_address_id` column is dropped on downgrade to `c41d9e7a2b18`).
+   - Refuse with `RuntimeError` if any `send_attempts` rows contain Stage 5-only or lossy state relative to `c41d9e7a2b18`:
+     - In-flight or uncertain states (`status IN ('pending', 'sending', 'unknown')`) or active leases (`lease_token IS NOT NULL` / `lease_expires_at IS NOT NULL`), since downgrade drops lease columns and Stage 5 sequence locks.
+     - Reconciliation audit metadata (`reconciled_at`, `reconciled_outcome`, or `reconciliation_notes` non-null) or pre-dispatch/inconsistent quota states (`(status = 'failed' AND dispatch_started = 0)` or `(status = 'accepted' AND dispatch_started != 1)`), since dropping `dispatch_started` and reconciliation columns loses quota accounting and manual audit history.
+     - Stage 5 retry/provider/outcome metadata (`client_idempotency_key IS NOT NULL`, `error_type IS NOT NULL`, `provider NOT IN ('legacy_unconfigured', 'dry_run')`, or `COALESCE(delivery_outcome, '') != status`).
+   - Refuse with `RuntimeError` if any `outreach_events` rows contain Stage 5-only or non-representable delivery/provider state (`dry_run != 0`, `delivery_outcome != 'accepted'`, or `provider != 'legacy_unconfigured'`).
+2. **FK-Safe Teardown & Safe Status Restoration**:
    - Disable FKs via `autocommit_block()` (`PRAGMA foreign_keys=OFF`), drop Stage 5 indexes/constraints/columns on `outreach_events` and `send_attempts`, rebuild `approvals` restoring `UNIQUE(draft_id)` and dropping Stage 5 columns.
+   - Before dropping `send_attempts` Stage 5 columns (and immediately after dropping Stage 5 `CHECK` constraints so `'sent'` is valid), execute `UPDATE send_attempts SET status = 'sent' WHERE status = 'accepted' AND provider = 'legacy_unconfigured'` to restore historical pre-Stage-5 live attempts.
+   - **Dry-Run Rollback Limitation**: Historical pre-Stage-5 `dry_run = 1` attempts that held `status = 'sent'` are backfilled during `upgrade()` with `provider = 'dry_run'` and `status = 'accepted'`, making them schema-indistinguishable from Stage 5-created dry-run attempts (`provider = 'dry_run'`, `status = 'accepted'`, `delivery_outcome = 'accepted'`, `dispatch_started = 1`, matching `request_fingerprint` structure). To preserve Stage 5 dry-run `accepted` records without mislabeling them as `'sent'` (and without inventing non-canonical provider identifiers or extra columns), `downgrade()` intentionally restricts `'accepted' -> 'sent'` restoration to `provider = 'legacy_unconfigured'` and leaves `provider = 'dry_run'` rows at `'accepted'`.
    - Run `PRAGMA foreign_key_check` asserting `[]`, then re-enable `PRAGMA foreign_keys=ON` via `autocommit_block()` on the happy path only.
 
 ---
