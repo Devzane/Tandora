@@ -83,18 +83,44 @@ def _validate_pre_upgrade_data(bind: sa.Connection) -> None:
 
     invalid_approvals = bind.execute(
         sa.text(
-            "SELECT COUNT(*) FROM approvals a "
+            "SELECT a.id FROM approvals a "
             "LEFT JOIN outreach_threads t ON t.id = a.outreach_thread_id "
+            "LEFT JOIN email_addresses e ON e.id = t.selected_email_address_id "
             "LEFT JOIN drafts d ON d.id = a.draft_id "
-            "WHERE t.id IS NULL OR t.selected_email_address_id IS NULL OR d.id IS NULL "
+            "WHERE t.id IS NULL OR t.selected_email_address_id IS NULL OR e.id IS NULL OR d.id IS NULL "
+            "OR length(trim(COALESCE(a.recipient_address, ''))) = 0 "
             "OR d.draft_type NOT IN ('initial', 'followup') "
             "OR (d.draft_type = 'initial' AND d.followup_number IS NOT NULL) "
-            "OR (d.draft_type = 'followup' AND (d.followup_number IS NULL OR d.followup_number NOT IN (1, 2, 3)))"
+            "OR (d.draft_type = 'followup' AND (d.followup_number IS NULL OR d.followup_number NOT IN (1, 2, 3))) "
+            "ORDER BY a.id"
         )
-    ).scalar() or 0
-    if invalid_approvals > 0:
+    ).fetchall()
+    if invalid_approvals:
+        bad_ids = ", ".join(str(row[0]) for row in invalid_approvals)
         raise RuntimeError(
-            f"Cannot migrate approvals: found {invalid_approvals} row(s) that cannot be backfilled losslessly."
+            f"Cannot migrate approvals: row(s) [{bad_ids}] cannot be backfilled losslessly."
+        )
+
+    mismatched_approvals = bind.execute(
+        sa.text(
+            "SELECT a.id, a.outreach_thread_id, t.selected_email_address_id, "
+            "       a.recipient_address, e.address "
+            "FROM approvals a "
+            "JOIN outreach_threads t ON t.id = a.outreach_thread_id "
+            "JOIN email_addresses e ON e.id = t.selected_email_address_id "
+            "WHERE lower(trim(COALESCE(e.address, ''))) != lower(trim(COALESCE(a.recipient_address, ''))) "
+            "ORDER BY a.id"
+        )
+    ).fetchall()
+    if mismatched_approvals:
+        details = ", ".join(
+            f"approval_id={row[0]} (thread_id={row[1]}, selected_email_address_id={row[2]}, "
+            f"recorded={row[3]!r}, selected={row[4]!r})"
+            for row in mismatched_approvals
+        )
+        raise RuntimeError(
+            "Cannot migrate approvals: selected email address does not match recorded recipient_address "
+            f"for {details}."
         )
 
     invalid_attempts = bind.execute(
@@ -139,7 +165,6 @@ def upgrade() -> None:
     with op.get_context().autocommit_block():
         op.execute("PRAGMA foreign_keys=OFF")
     _ensure_sqlite_tx_started(bind)
-    _ensure_sqlite_tx_started(bind)
 
     # --- 1. approvals: backfill new fields and replace UNIQUE(draft_id) with active partial indexes ---
     op.add_column("approvals", sa.Column("selected_email_address_id", sa.Integer(), nullable=True))
@@ -156,8 +181,11 @@ def upgrade() -> None:
         sa.text(
             "UPDATE approvals "
             "SET selected_email_address_id = ("
-            "      SELECT t.selected_email_address_id FROM outreach_threads t "
-            "      WHERE t.id = approvals.outreach_thread_id"
+            "      SELECT t.selected_email_address_id "
+            "      FROM outreach_threads t "
+            "      JOIN email_addresses e ON e.id = t.selected_email_address_id "
+            "      WHERE t.id = approvals.outreach_thread_id "
+            "        AND lower(trim(COALESCE(e.address, ''))) = lower(trim(COALESCE(approvals.recipient_address, '')))"
             "    ), "
             "    draft_type = ("
             "      SELECT d.draft_type FROM drafts d WHERE d.id = approvals.draft_id"
@@ -518,6 +546,90 @@ def downgrade() -> None:
             "cannot be represented safely without the status column."
         )
 
+    mismatched_bound_approvals = bind.execute(
+        sa.text(
+            "SELECT a.id FROM approvals a "
+            "LEFT JOIN outreach_threads t ON t.id = a.outreach_thread_id "
+            "LEFT JOIN email_addresses e ON e.id = a.selected_email_address_id "
+            "WHERE t.id IS NULL OR t.selected_email_address_id IS NULL OR e.id IS NULL "
+            "OR a.selected_email_address_id != t.selected_email_address_id "
+            "OR lower(trim(COALESCE(e.address, ''))) != lower(trim(COALESCE(a.recipient_address, '')))"
+        )
+    ).fetchall()
+    if mismatched_bound_approvals:
+        bad_ids = ", ".join(str(row[0]) for row in mismatched_bound_approvals)
+        raise RuntimeError(
+            "Cannot downgrade Stage 5 schema: approval selected_email_address_id binding "
+            f"cannot be preserved losslessly for approval_id(s) [{bad_ids}]."
+        )
+
+    inflight_or_uncertain_attempts = bind.execute(
+        sa.text(
+            "SELECT id, status FROM send_attempts "
+            "WHERE status IN ('pending', 'sending', 'unknown') "
+            "OR lease_token IS NOT NULL "
+            "OR lease_expires_at IS NOT NULL "
+            "ORDER BY id"
+        )
+    ).fetchall()
+    if inflight_or_uncertain_attempts:
+        details = ", ".join(f"{row[0]}({row[1]})" for row in inflight_or_uncertain_attempts)
+        raise RuntimeError(
+            "Cannot downgrade Stage 5 schema: in-flight or uncertain send_attempts "
+            f"[{details}] require Stage 5 lease and sequence-lock protections."
+        )
+
+    reconciled_or_predispatch_attempts = bind.execute(
+        sa.text(
+            "SELECT id FROM send_attempts "
+            "WHERE reconciled_at IS NOT NULL "
+            "OR reconciled_outcome IS NOT NULL "
+            "OR reconciliation_notes IS NOT NULL "
+            "OR (status = 'failed' AND dispatch_started = 0) "
+            "OR (status = 'accepted' AND dispatch_started != 1) "
+            "ORDER BY id"
+        )
+    ).fetchall()
+    if reconciled_or_predispatch_attempts:
+        bad_ids = ", ".join(str(row[0]) for row in reconciled_or_predispatch_attempts)
+        raise RuntimeError(
+            "Cannot downgrade Stage 5 schema: reconciled or pre-dispatch quota send_attempts "
+            f"[{bad_ids}] cannot be represented losslessly without Stage 5 columns."
+        )
+
+    stage5_only_attempts = bind.execute(
+        sa.text(
+            "SELECT id FROM send_attempts "
+            "WHERE client_idempotency_key IS NOT NULL "
+            "OR error_type IS NOT NULL "
+            "OR provider NOT IN ('legacy_unconfigured', 'dry_run') "
+            "OR COALESCE(delivery_outcome, '') != status "
+            "ORDER BY id"
+        )
+    ).fetchall()
+    if stage5_only_attempts:
+        bad_ids = ", ".join(str(row[0]) for row in stage5_only_attempts)
+        raise RuntimeError(
+            "Cannot downgrade Stage 5 schema: Stage 5 provider, idempotency, or structured "
+            f"outcome metadata would be lost for send_attempt_id(s) [{bad_ids}]."
+        )
+
+    incompatible_events = bind.execute(
+        sa.text(
+            "SELECT id FROM outreach_events "
+            "WHERE dry_run != 0 "
+            "OR delivery_outcome != 'accepted' "
+            "OR provider != 'legacy_unconfigured' "
+            "ORDER BY id"
+        )
+    ).fetchall()
+    if incompatible_events:
+        bad_ids = ", ".join(str(row[0]) for row in incompatible_events)
+        raise RuntimeError(
+            "Cannot downgrade Stage 5 schema: Stage 5 outreach_events metadata "
+            f"cannot be represented losslessly for outreach_event_id(s) [{bad_ids}]."
+        )
+
     with op.get_context().autocommit_block():
         op.execute("PRAGMA foreign_keys=OFF")
     _ensure_sqlite_tx_started(bind)
@@ -542,6 +654,8 @@ def downgrade() -> None:
     op.drop_index("uq_send_attempts_live_followup", table_name="send_attempts")
     op.drop_index("uq_send_attempts_live_initial", table_name="send_attempts")
     op.drop_index("uq_send_attempts_thread_client_key", table_name="send_attempts")
+    # Drop Stage 5 CHECK/UNIQUE constraints first so legacy 'sent' status is permitted
+    # while the Stage 5 provider column is still present for safe reverse mapping.
     with op.batch_alter_table("send_attempts") as batch_op:
         batch_op.drop_constraint("uq_send_attempts_thread_draft_attempt", type_="unique")
         batch_op.drop_constraint("ck_send_attempts_reconciled_outcome", type_="check")
@@ -551,6 +665,16 @@ def downgrade() -> None:
         batch_op.drop_constraint("ck_send_attempts_draft_type", type_="check")
         batch_op.drop_constraint("ck_send_attempts_delivery_outcome", type_="check")
         batch_op.drop_constraint("ck_send_attempts_status", type_="check")
+
+    op.execute(
+        sa.text(
+            "UPDATE send_attempts "
+            "SET status = 'sent' "
+            "WHERE status = 'accepted' AND provider = 'legacy_unconfigured'"
+        )
+    )
+
+    with op.batch_alter_table("send_attempts") as batch_op:
         batch_op.drop_column("lease_token")
         batch_op.drop_column("lease_expires_at")
         batch_op.drop_column("reconciliation_notes")
