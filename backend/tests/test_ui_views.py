@@ -1,5 +1,14 @@
 """Tests for server-rendered local web UI endpoints."""
 
+from datetime import timedelta
+import hashlib
+import re
+
+from app.database import utc_now_naive
+from app.models.approval import Approval
+from app.models.draft import Draft
+from app.models.outreach_thread import OutreachThread
+from app.models.send_attempt import SendAttempt
 from app.schemas.company import CompanyCreate
 from app.schemas.opportunity import OpportunityCreate
 from app.schemas.contact import ContactCreate, EmailAddressCreate
@@ -196,3 +205,85 @@ def test_suppressions_view(client, test_db):
     assert "Suppressed Corp" in r.text
     assert "Blocked User" in r.text
     assert "blocked@example.com" in r.text
+
+
+def test_dashboard_daily_sends_counts_accepted_and_sending_attempts(client, test_db):
+    """Dashboard daily quota count includes today's 'accepted' and 'sending' attempts only."""
+    comp = create_company(test_db, CompanyCreate(name="Quota Corp"))
+    contact, _ = create_contact(test_db, ContactCreate(company_id=comp.id, first_name="Alex", last_name="Lee"))
+    email = add_email_address(test_db, contact.id, EmailAddressCreate(address="alex@quotacorp.example"))
+
+    now = utc_now_naive()
+    # One attempt per thread because Stage 5 enforces one live active/accepted initial attempt per thread.
+    cases = [
+        ("accepted", "accepted", 1, now),                      # Counted
+        ("sending", None, 1, now),                             # Counted
+        ("pending", None, 0, now),                             # Excluded (status)
+        ("failed", "failed", 1, now),                          # Excluded (status)
+        ("accepted", "accepted", 1, now - timedelta(days=1)),  # Excluded (yesterday)
+    ]
+
+    for idx, (attempt_status, outcome, dispatch_started, created_at) in enumerate(cases, start=1):
+        opp = create_opportunity(
+            test_db,
+            OpportunityCreate(company_id=comp.id, type="employment", title=f"Role {idx}"),
+        )
+        thread = OutreachThread(
+            opportunity_id=opp.id,
+            contact_id=contact.id,
+            selected_email_address_id=email.id,
+            status="draft",
+        )
+        test_db.add(thread)
+        test_db.flush()
+
+        draft = Draft(
+            outreach_thread_id=thread.id,
+            version=1,
+            draft_type="initial",
+            subject=f"Hello Alex {idx}",
+            body="Paragraph one.\n\nParagraph two.\n\nParagraph three.",
+            is_edited=0,
+        )
+        test_db.add(draft)
+        test_db.flush()
+
+        approval = Approval(
+            draft_id=draft.id,
+            outreach_thread_id=thread.id,
+            selected_email_address_id=email.id,
+            draft_type="initial",
+            status="active",
+            approved_content_hash=hashlib.sha256(f"approved-{idx}".encode("utf-8")).hexdigest(),
+            recipient_address=email.address.lower(),
+            subject_snapshot=draft.subject,
+            body_snapshot=draft.body,
+            approved_at=now,
+        )
+        test_db.add(approval)
+        test_db.flush()
+
+        test_db.add(
+            SendAttempt(
+                outreach_thread_id=thread.id,
+                draft_id=draft.id,
+                approval_id=approval.id,
+                idempotency_key=hashlib.sha256(f"idem-{idx}".encode("utf-8")).hexdigest(),
+                draft_type="initial",
+                request_fingerprint=hashlib.sha256(f"fp-{idx}".encode("utf-8")).hexdigest(),
+                provider="mock_live",
+                status=attempt_status,
+                delivery_outcome=outcome,
+                dispatch_started=dispatch_started,
+                attempt_number=1,
+                recipient_address=email.address.lower(),
+                dry_run=0,
+                created_at=created_at,
+            )
+        )
+
+    test_db.commit()
+
+    response = client.get("/")
+    assert response.status_code == 200
+    assert re.search(r"Daily Quota Used</div>\s*<div class=\"value\">2 / 20</div>", response.text)
