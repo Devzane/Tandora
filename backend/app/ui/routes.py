@@ -2,7 +2,6 @@
 
 import logging
 from pathlib import Path
-from datetime import datetime, timezone
 from urllib.parse import urlencode, urlparse
 import uuid
 from fastapi import APIRouter, Depends, Form, Query, Request, status
@@ -11,7 +10,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session, selectinload
 
-from app.database import get_db
+from app.database import get_db, utc_now_naive
 from app.config import MissingCredentialError, get_settings
 from app.models.company import Company
 from app.models.opportunity import Opportunity
@@ -206,12 +205,12 @@ def dashboard_view(request: Request, db: Session = Depends(get_db)):
     ) or 0
 
     # Sends today count
-    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start = utc_now_naive().replace(hour=0, minute=0, second=0, microsecond=0)
     daily_sends = db.scalar(
         select(func.count())
         .select_from(SendAttempt)
         .where(
-            SendAttempt.status.in_(["sent", "sending"]),
+            SendAttempt.status.in_(["accepted", "sending"]),
             SendAttempt.created_at >= today_start,
         )
     ) or 0
